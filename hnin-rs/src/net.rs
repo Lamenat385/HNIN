@@ -491,42 +491,69 @@ impl HypercubeNet {
         let q = self.q;
         let out_len = b_count * p_count * count * q;
         let mut out = vec![0i8; out_len];
-        let mut xt = vec![0i8; n];
-        let mut s = vec![0i32; n];
-        let mut next = vec![0i8; n];
-        let mut x = vec![0i8; n];
-        let mut u = vec![0i8; n];
-        let mut zero = vec![0i8; n];
-        let t_end = if count == 0 { 0 } else { self.delay + (count - 1) * self.period };
-        for b in 0..b_count {
-            let codes = &codes_batch[b * code_len..(b + 1) * code_len];
-            for pi in 0..p_count {
-                x.fill(0);
-                zero.fill(0);
-                let mut k_out = 0usize;
-                for t in 0..=t_end {
-                    if count > 0 && t >= self.delay && (t - self.delay) % self.period == 0 {
-                        let base = ((b * p_count + pi) * count + k_out) * q;
-                        for (oj, &o) in self.outputs.iter().enumerate() {
-                            out[base + oj] = x[o];
+        if out_len == 0 {
+            return Ok(out);
+        }
+        let t_end = self.delay + (count - 1) * self.period;
+        let d = self.d;
+        let work = b_count * p_count * (t_end + 1) * n * d;
+        let threads = if work >= 2_000_000 && b_count > 1 {
+            std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1)
+                .min(b_count)
+        } else {
+            1
+        };
+        let run_codes = |codes_chunk: &[u8], out_chunk: &mut [i8], bb: usize| {
+            let mut xt = vec![0i8; n];
+            let mut s = vec![0i32; n];
+            let mut next = vec![0i8; n];
+            let mut x = vec![0i8; n];
+            let mut u = vec![0i8; n];
+            let mut zero = vec![0i8; n];
+            for b in 0..bb {
+                let codes = &codes_chunk[b * code_len..(b + 1) * code_len];
+                for pi in 0..p_count {
+                    x.fill(0);
+                    zero.fill(0);
+                    let mut k_out = 0usize;
+                    for t in 0..=t_end {
+                        if t >= self.delay && (t - self.delay) % self.period == 0 {
+                            let base = ((b * p_count + pi) * count + k_out) * q;
+                            for (oj, &o) in self.outputs.iter().enumerate() {
+                                out_chunk[base + oj] = x[o];
+                            }
+                            k_out += 1;
+                            if k_out >= count {
+                                break;
+                            }
                         }
-                        k_out += 1;
-                        if k_out >= count {
-                            break;
+                        if t == 0 {
+                            u.fill(0);
+                            for j in 0..self.p {
+                                u[self.inputs[j]] = vs[pi * self.p + j];
+                            }
+                        } else {
+                            u.copy_from_slice(&zero);
                         }
+                        self.tick_into(&x, &u, codes, &mut xt, &mut s, &mut next);
+                        x.copy_from_slice(&next);
                     }
-                    if t == 0 {
-                        u.fill(0);
-                        for j in 0..self.p {
-                            u[self.inputs[j]] = vs[pi * self.p + j];
-                        }
-                    } else {
-                        u.copy_from_slice(&zero);
-                    }
-                    self.tick_into(&x, &u, codes, &mut xt, &mut s, &mut next);
-                    x.copy_from_slice(&next);
                 }
             }
+        };
+        if threads <= 1 {
+            run_codes(codes_batch, &mut out, b_count);
+        } else {
+            let chunk_b = (b_count + threads - 1) / threads;
+            let out_chunk_len = chunk_b * p_count * count * q;
+            std::thread::scope(|scope| {
+                let code_chunks = codes_batch.chunks(chunk_b * code_len);
+                let out_chunks = out.chunks_mut(out_chunk_len);
+                for (cb, ob) in code_chunks.zip(out_chunks) {
+                    let bb = cb.len() / code_len;
+                    scope.spawn(move || run_codes(cb, ob, bb));
+                }
+            });
         }
         Ok(out)
     }
