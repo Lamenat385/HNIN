@@ -1,6 +1,6 @@
 """HNIN: гиперкубическая нейронная сеть с int8-арифметикой.
 
-Инференс (§1-8) и обучение (§9) по TASK. Зависимость только NumPy.
+Инференс и обучение описаны в README.md. Зависимость только NumPy.
 """
 
 import argparse
@@ -17,12 +17,6 @@ PLACE_LIMIT = 5_000_000  # предел полного перебора разм
 
 def clip8(z):
     return np.clip(z, IMIN, IMAX).astype(np.int8)
-
-
-def qround(z):
-    """Округление к ближайшему целому, половина — от нуля."""
-    z = np.asarray(z, np.float64)
-    return np.sign(z) * np.floor(np.abs(z) + 0.5)
 
 
 def act8(s):
@@ -387,62 +381,6 @@ class HypercubeNet:
         self.set_masters_from_codes(codes)
         return base, moves
 
-    def refine_channels(self, vs, ys, max_sweeps=16, chunk=1024, tol=1e-9,
-                        channels=None, rng=None):
-        """Покоординатный спуск по 16 кодам каждого ребра.
-
-        Ход — любая замена кода одного ребра (15 вариантов), а не только
-        переворот одного бита: знак, направление и величину ребра обычно
-        надо менять совместно. Принимается лучший строго улучшающий ход.
-
-        channels — сколько рёбер проверять за проход (для больших d, где
-        полный перебор 15nd кодов дорог); подмножество берётся случайно при
-        заданном rng. Возвращает (loss, число ходов).
-        """
-        vs = np.asarray(vs, np.int8)
-        if self.p == 1:
-            vs = vs.ravel()
-        ys = np.asarray(ys, float)
-        if self.q == 1:
-            ys = ys.ravel()
-        codes = self.weights().copy()
-        base = float(self._loss_codes(codes[None], vs, ys)[0])
-        moves = 0
-        for _ in range(max_sweeps):
-            if channels is not None and channels < self.n * self.d:
-                if rng is None:
-                    sel = np.arange(channels)
-                else:
-                    sel = rng.choice(self.n * self.d, size=channels,
-                                     replace=False)
-            else:
-                sel = np.arange(self.n * self.d)
-            cand, keys = [], []
-            for t in sel:
-                i, k = divmod(int(t), self.d)
-                for c in range(16):
-                    if c == codes[i, k]:
-                        continue
-                    cc = codes.copy()
-                    cc[i, k] = c
-                    cand.append(cc)
-                    keys.append((i, k, c))
-            if not cand:
-                break
-            losses = np.empty(len(cand), float)
-            for s in range(0, len(cand), chunk):
-                losses[s:s + chunk] = self._loss_codes(
-                    np.stack(cand[s:s + chunk]), vs, ys)
-            j = int(np.argmin(losses))
-            if losses[j] >= base - tol:
-                break
-            i, k, c = keys[j]
-            codes[i, k] = c
-            base = float(losses[j])
-            moves += 1
-        self.set_masters_from_codes(codes)
-        return base, moves
-
     def _rmse_codes(self, codes, vs, ys):
         vs = np.asarray(vs, np.int8)
         if self.p == 1:
@@ -534,15 +472,6 @@ class HypercubeNet:
             total += float(diff @ diff) / (K * self.q)
         return total
 
-    def _loss_mode1(self, vs, ys):
-        zero = np.zeros(self.n, np.int8)
-        total = 0.0
-        for v, y in zip(vs, ys):
-            xs, _, _ = self._run([self._u(v)] + [zero] * (self.N - 1))
-            diff = xs[self.N][list(self.outputs)].astype(float) - np.asarray(y, float)
-            total += float(diff @ diff) / self.q
-        return total / len(vs)
-
     def _step_bits(self, grad, loss_fn, loss_batch_fn=None, topk=32, passes=4):
         """Один дискретный шаг квантованного оптимизатора.
 
@@ -607,6 +536,64 @@ class HypercubeNet:
         axes = tuple(range(1, d.ndim))
         return np.mean(d * d, axis=axes) / self.q
 
+    def _loss_codes_chunked(self, codes, vs, ys, chunk=64):
+        """Loss для пачки кодов, разбитой на пачки по chunk."""
+        codes = np.asarray(codes, np.int8)
+        if codes.ndim == 2:
+            codes = codes[None]
+        out = np.empty(len(codes), float)
+        for s in range(0, len(codes), max(1, int(chunk))):
+            out[s:s + chunk] = self._loss_codes(codes[s:s + chunk], vs, ys)
+        return out
+
+    @staticmethod
+    def _code_bits(codes):
+        """Коды (..., n, d) -> биты (..., n, d, 4)."""
+        return ((codes[..., None] >> np.arange(4, dtype=np.int8)) & 1).astype(np.int8)
+
+    def _tr_refine(self, codes, vs, ys, steps=1, budgets=(1, 4, 16, 64),
+                   act_floor=8.0, tol=1e-9, chunk=128):
+        """Локальная доводка кода: STE-BPTT + точный line search групп битов."""
+        codes = np.asarray(codes, np.int8).copy()
+        base = float(self._loss_codes(codes[None], vs, ys)[0])
+        for _ in range(max(0, int(steps))):
+            bits = self._code_bits(codes)
+            _, grad = self._bptt_batch(bits, vs, ys, act_floor=act_floor)
+            score = (grad * (2.0 * bits - 1)).ravel()
+            order = np.argsort(-score)
+            pos = order[score[order] > 0]
+            if pos.size == 0:
+                break
+            cand, seen = [], set()
+            for q in budgets:
+                q = min(int(q), int(pos.size))
+                if q <= 0 or q in seen:
+                    continue
+                seen.add(q)
+                cc = codes.copy()
+                for t in pos[:q]:
+                    i = int(t) // (self.d * 4)
+                    rem = int(t) % (self.d * 4)
+                    k, b = divmod(rem, 4)
+                    cc[i, k] ^= np.int8(1 << b)
+                cand.append(cc)
+            gain = np.maximum(score.reshape(self.n, self.d, 4), 0.0).sum(axis=2)
+            i, k = np.unravel_index(int(np.argmax(gain)), gain.shape)
+            bs = score.reshape(self.n, self.d, 4)[i, k] > 0
+            if np.any(bs):
+                cc = codes.copy()
+                for b in np.flatnonzero(bs):
+                    cc[i, k] ^= np.int8(1 << b)
+                cand.append(cc)
+            if not cand:
+                break
+            losses = self._loss_codes_chunked(np.stack(cand), vs, ys, chunk)
+            j = int(np.argmin(losses))
+            if losses[j] >= base - tol:
+                break
+            codes, base = cand[j], float(losses[j])
+        return codes
+
     def refine_pairs(self, vs, ys, max_moves=8, chunk=256, tol=1e-6):
         """Выход из однобитного локального оптимума: перебор пар битов.
 
@@ -654,101 +641,155 @@ class HypercubeNet:
         self.set_masters_from_codes(codes)
         return base, moves
 
-    def polish(self, vs, ys, max_moves=20, singles=None, proposals=256,
-               kmax=8, seed=0, tol=1e-6, chunk=256):
-        """Доводка стартового бассейна точным line search.
+    def memetic_ga(self, vs, ys, val=None, pop=32, generations=30, elite=4,
+                   tournament=3, crossover=0.7, block_cross=True,
+                   mutation_max=8, seed=0, screen_size=64, eval_size=256,
+                   promote=8, local_top=2, local_steps=2,
+                   local_budgets=(1, 4, 16, 64), immigrants=2,
+                   patience=20, tol=1e-9, chunk=64, act_floor=8.0,
+                   verbose=False):
+        """Меметический GA: популяция + STE-мутации + локальная TR-доводка.
 
-        Кандидаты: одиночные биты и мультибитные ходы, сэмплированные из
-        окрестности самых перспективных битов по STE-градиенту. Принимается
-        только строго улучшающий ход. Возвращает (loss, список ходов).
+        Геном — коды (n, d); fitness на калибровке считается каскадно:
+        вся популяция на screen_size точках, top promote — на eval_size,
+        лучшие local_top доводятся _tr_refine, контрольная точка выбирается
+        по val RMSE (если val задан) или eval loss. Возвращает (score, codes).
         """
+        if self.p != 1:
+            raise ValueError("memetic_ga рассчитан на p=1")
+        if pop < 2:
+            raise ValueError("нужно pop >= 2")
         vs = np.asarray(vs, np.int8)
-        if self.p == 1:
+        if vs.ndim > 1:
             vs = vs.ravel()
         ys = np.asarray(ys, float)
         if self.q == 1:
             ys = ys.ravel()
+        N = len(vs)
+        if N == 0 or len(ys) != N:
+            raise ValueError("нужны непустые vs и ys одинаковой длины")
+        val_v = val_y = None
+        if val is not None:
+            val_v = np.asarray(val[0], np.int8)
+            if val_v.ndim > 1:
+                val_v = val_v.ravel()
+            val_y = np.asarray(val[1], float)
+            if self.q == 1:
+                val_y = val_y.ravel()
+            if len(val_v) == 0 or len(val_v) != len(val_y):
+                raise ValueError("неверная валидационная выборка")
+
         rr = np.random.default_rng(seed)
-        codes = self.weights().copy()
-        base = float(self._loss_codes(codes[None], vs, ys)[0])
-        bits = [(i, k, b) for i in range(self.n) for k in range(self.d)
-                for b in range(4)]
-        _, grad = self._bptt_batch(self.bits(), vs, ys)
-        score = np.abs(grad).ravel()
-        order = np.argsort(-score)
-        pool = order[:max(64, min(len(bits), 8 * proposals))]
-        moves = []
-        for _ in range(max_moves):
-            cand, desc = [], []
-            if singles is None or singles >= len(bits):
-                sel = np.arange(len(bits))
+        srng = np.random.default_rng(seed + 1)
+        ns = min(max(1, int(screen_size)), N)
+        ne = min(max(1, int(eval_size)), N)
+        s_idx = srng.choice(N, size=ns, replace=False) if ns < N else np.arange(N)
+        e_idx = srng.choice(N, size=ne, replace=False) if ne < N else np.arange(N)
+        sv, sy = vs[s_idx], ys[s_idx]
+        ev, ey = vs[e_idx], ys[e_idx]
+
+        codes = rr.integers(0, 16, size=(pop, self.n, self.d), dtype=np.int8)
+        codes[0] = self.weights()
+        if pop > 1:
+            codes[1] = 0  # единичные каналы: полезная структурная заготовка
+        best_codes = codes[0].copy()
+        if val is not None:
+            best_score = self._rmse_codes(best_codes, val_v, val_y)
+        else:
+            best_score = float(self._loss_codes(best_codes[None], ev, ey)[0])
+        no_improve = 0
+        n_elite = max(0, min(int(elite), pop - 1))
+        n_imm = max(0, min(int(immigrants), pop - n_elite))
+        n_local = max(0, min(int(local_top), pop - n_elite))
+
+        def validate(c, eval_loss=None):
+            if val is not None:
+                return self._rmse_codes(c, val_v, val_y)
+            if eval_loss is None:
+                eval_loss = float(self._loss_codes(c[None], ev, ey)[0])
+            return eval_loss
+
+        for gen in range(max(0, int(generations))):
+            losses = self._loss_codes_chunked(codes, sv, sy, chunk)
+            order = np.argsort(losses)
+            k_prom = min(max(1, int(promote)), pop)
+            prom = order[:k_prom]
+            e_losses = self._loss_codes_chunked(codes[prom], ev, ey, chunk)
+            top_prom = int(np.argmin(e_losses))
+            improved = False
+            cand = codes[prom[top_prom]]
+            sc = validate(cand, float(e_losses[top_prom]))
+            if sc < best_score - 1e-12:
+                best_score, best_codes, improved = sc, cand.copy(), True
+
+            # Saliency одного STE-BPTT по лучшей особи на screen-выборке.
+            best_bits = self._code_bits(codes[order[0]])
+            _, grad = self._bptt_batch(best_bits, sv, sy, act_floor=act_floor)
+            bit_gain = (grad * (2.0 * best_bits - 1)).reshape(self.n * self.d, 4)
+            ch_gain = np.maximum(bit_gain, 0.0).sum(axis=1)
+            n_ch = self.n * self.d
+            top_ch = np.argsort(-ch_gain)[:max(1, min(n_ch, max(64, n_ch // 20)))]
+
+            def select_parent():
+                idx = rr.integers(0, pop, size=max(1, int(tournament)))
+                return codes[int(idx[np.argmin(losses[idx])])]
+
+            parents = [codes[int(i)].copy() for i in order[:n_elite]]
+            n_off = pop - n_elite - n_imm
+            while len(parents) < n_elite + n_off:
+                p1, p2 = select_parent(), select_parent()
+                if rr.random() < crossover:
+                    if block_cross:
+                        mask = rr.random((self.n, 1)) < 0.5
+                    else:
+                        mask = rr.random((self.n, self.d)) < 0.5
+                    child = np.where(mask, p1, p2).astype(np.int8)
+                else:
+                    child = p1.copy()
+                nmut = int(rr.integers(1, int(mutation_max) + 1)) if mutation_max > 0 else 0
+                for _ in range(nmut):
+                    if rr.random() < 0.7:
+                        flat = int(rr.choice(top_ch))
+                    else:
+                        flat = int(rr.integers(n_ch))
+                    i, k = divmod(flat, self.d)
+                    if rr.random() < 0.5:
+                        b = int(rr.integers(4))
+                        child[i, k] ^= np.int8(1 << b)
+                    else:
+                        child[i, k] = np.int8(rr.integers(0, 16))
+                parents.append(child)
+            for _ in range(n_imm):
+                parents.append(rr.integers(0, 16, size=(self.n, self.d),
+                                           dtype=np.int8))
+            next_codes = np.stack(parents[:pop])
+
+            # Локальная доводка лучших по eval и вставка вместо худших потомков.
+            loc_order = prom[np.argsort(e_losses)[:n_local]]
+            for j, idx in enumerate(loc_order):
+                refined = self._tr_refine(
+                    codes[int(idx)], ev, ey, steps=local_steps,
+                    budgets=local_budgets, act_floor=act_floor,
+                    tol=tol, chunk=chunk)
+                slot = pop - 1 - j
+                if slot >= n_elite:
+                    next_codes[slot] = refined
+                sc = validate(refined)
+                if sc < best_score - 1e-12:
+                    best_score, best_codes, improved = sc, refined.copy(), True
+            codes = next_codes
+            if improved:
+                no_improve = 0
             else:
-                sel = order[:min(len(bits), singles)]
-            for t in sel:
-                i, k, b = bits[t]
-                c = codes.copy()
-                c[i, k] ^= (1 << b)
-                cand.append(c)
-                desc.append(((i, k, b),))
-            for _ in range(proposals):
-                kk = int(rr.integers(2, kmax + 1))
-                kk = min(kk, len(pool))
-                idx = rr.choice(pool, size=kk, replace=False)
-                c = codes.copy()
-                move = []
-                for t in idx:
-                    i, k, b = bits[t]
-                    c[i, k] ^= (1 << b)
-                    move.append((i, k, b))
-                cand.append(c)
-                desc.append(tuple(move))
-            losses = np.empty(len(cand), float)
-            for s in range(0, len(cand), chunk):
-                losses[s:s + chunk] = self._loss_codes(
-                    np.stack(cand[s:s + chunk]), vs, ys)
-            j = int(np.argmin(losses))
-            if losses[j] >= base - tol:
+                no_improve += 1
+            if verbose:
+                print(f"  ga gen {gen + 1}: screen {losses.min():.4f}  "
+                      f"best {best_score:.4f}")
+            if patience is not None and no_improve >= int(patience):
                 break
-            for i, k, b in desc[j]:
-                codes[i, k] ^= (1 << b)
-            base = float(losses[j])
-            moves.append(desc[j])
-        self.set_masters_from_codes(codes)
-        return base, moves
 
-    def basin_hop(self, vs, ys, val, rounds=6, kick=4, seed=0, **polish_kw):
-        """Итеративный локальный поиск: случайный пинок + polish.
-
-        Стартовый код считается уже отполированным. Каждый раунд делает
-        случайный мультибитный пинок, снова полирует и оставляет результат
-        только если он лучше по val. Возвращает (val_rmse, codes).
-        """
-        vs = np.asarray(vs, np.int8)
-        if self.p == 1:
-            vs = vs.ravel()
-        ys = np.asarray(ys, float)
-        if self.q == 1:
-            ys = ys.ravel()
-        val_v = np.asarray(val[0], np.int8)
-        val_y = np.asarray(val[1], float)
-        rr = np.random.default_rng(seed)
-        best = self.weights().copy()
-        best_val = self._rmse_codes(best, val_v, val_y)
-        bits = [(i, k, b) for i in range(self.n) for k in range(self.d)
-                for b in range(4)]
-        for r in range(rounds):
-            codes = best.copy()
-            for _ in range(kick):
-                i, k, b = bits[int(rr.integers(len(bits)))]
-                codes[i, k] ^= (1 << b)
-            self.set_masters_from_codes(codes)
-            self.polish(vs, ys, seed=seed + r + 1, **polish_kw)
-            cur = self.weights().copy()
-            cur_val = self._rmse_codes(cur, val_v, val_y)
-            if cur_val < best_val - 1e-12:
-                best, best_val = cur, cur_val
-        self.set_masters_from_codes(best)
-        return best_val, best
+        self.set_masters_from_codes(best_codes)
+        return float(best_score), best_codes
 
     def fit(self, vs, ys, epochs=200, lr=0.1, M=None):
         """STE-BPTT + дискретный line search. vs: входы на тактах kN, ys: цели M+kN."""
@@ -947,6 +988,16 @@ def _selftest():
         pass
     else:
         raise AssertionError("вход вне int8 должен отвергаться")
+
+    # 10. memetic_ga оставляет в сети возвращённые лучшие коды
+    mnet = HypercubeNet(2, 1, 1, N=2, M=2, seed=5)
+    mv = np.array([-60, -20, 0, 30, 70], np.int8)
+    my = mv.astype(float) / 8.0
+    msc, mc = mnet.memetic_ga(mv, my, pop=6, generations=2, seed=0,
+                              screen_size=4, eval_size=5, promote=2,
+                              local_top=1, local_steps=1, chunk=8,
+                              patience=None)
+    assert np.array_equal(mnet.weights(), mc) and np.isfinite(msc)
 
     print(f"selftest: ok ({len(net.inputs)} inputs, {len(net.outputs)} outputs; "
           f"loss {before:.4f} -> {after:.4f}; output {int(snet.infer(v)[0])})")
