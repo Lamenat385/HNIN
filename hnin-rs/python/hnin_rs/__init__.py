@@ -160,6 +160,8 @@ def _configure(lib: ctypes.CDLL) -> None:
     proto("hnin_eval_codes_scalar", c_i32, c_vp, PU8, c_size, PI8, c_size, PI8)
     proto("hnin_eval_periodic_codes", c_i32, c_vp, PU8, c_size, PI8, c_size, c_size, PI8)
     proto("hnin_bptt_periodic", c_i32, c_vp, PU8, PI8, c_size, PF32, PF32, c_size, c_f32, PF64, PF32)
+    proto("hnin_eval_stream_codes", c_i32, c_vp, PU8, c_size, PI8, c_size, PI8)
+    proto("hnin_bptt_stream", c_i32, c_vp, PU8, PI8, c_size, PF32, c_f32, PF64, PF32)
     proto("hnin_rmse_code", c_i32, c_vp, PU8, PI8, c_size, PF32, PF64)
     proto("hnin_memetic_ga", c_i32, c_vp, PI8, PF32, c_size, PI8, PF32, c_size,
           ctypes.POINTER(_CGaConfig), PF64, PU8)
@@ -546,6 +548,54 @@ class HypercubeNet:
             ptr, _ptr_u8(np.ascontiguousarray(ca.reshape(-1), dtype=np.uint8)),
             _ptr_i8(np.ascontiguousarray(va.reshape(-1), dtype=np.int8)), P,
             _ptr_f32(ya), w_ptr, int(count), float(act_floor),
+            ctypes.byref(loss), grad.ctypes.data_as(PF32)))
+        return float(loss.value), grad.reshape(self.n, self.d, 4)
+
+    def eval_stream_codes(self, codes, vs) -> np.ndarray:
+        """Батчевый точный проход режима 3: коды (B,n,d), поток vs (K,) или (K,p)."""
+        ptr = self._ensure()
+        ca = _as_u8_codes(codes, "codes")
+        if ca.ndim == 2:
+            ca = ca[None]
+        if ca.ndim != 3 or ca.shape[1:] != (self.n, self.d):
+            raise ValueError(f"codes должен иметь форму (B, {self.n}, {self.d})")
+        va = _as_i8(vs, "vs")
+        if self.p == 1 and va.ndim == 1:
+            va = va.reshape(-1, 1)
+        if va.ndim != 2 or va.shape[1] != self.p:
+            raise ValueError(f"vs должен иметь форму (K, {self.p})")
+        B, K = ca.shape[0], va.shape[0]
+        flat_c = np.ascontiguousarray(ca.reshape(-1), dtype=np.uint8)
+        flat_v = np.ascontiguousarray(va.reshape(-1), dtype=np.int8)
+        out = np.empty(B * K * self.q, dtype=np.int8)
+        _check(_LIB.hnin_eval_stream_codes(
+            ptr, _ptr_u8(flat_c), B, _ptr_i8(flat_v), K, _ptr_i8(out)))
+        out = out.reshape(B, K, self.q)
+        if self.q == 1:
+            return out[..., 0]
+        return out
+
+    def bptt_stream(self, codes, vs, ys, act_floor: float = 8.0):
+        """STE-BPTT режима 3 по кодам (n,d): возвращает (MSE, grad (n,d,4))."""
+        ptr = self._ensure()
+        ca = _as_u8_codes(codes, "codes")
+        if ca.shape != (self.n, self.d):
+            raise ValueError(f"codes должен иметь форму ({self.n}, {self.d})")
+        va = _as_i8(vs, "vs")
+        if self.p == 1 and va.ndim == 1:
+            va = va.reshape(-1, 1)
+        if va.ndim != 2 or va.shape[1] != self.p:
+            raise ValueError(f"vs должен иметь форму (K, {self.p})")
+        K = va.shape[0]
+        ya = _as_f32(ys, "ys")
+        if ya.size != K * self.q:
+            raise ValueError("неверная форма ys")
+        loss = ctypes.c_double()
+        grad = np.empty(self.n * self.d * 4, dtype=np.float32)
+        _check(_LIB.hnin_bptt_stream(
+            ptr, _ptr_u8(np.ascontiguousarray(ca.reshape(-1), dtype=np.uint8)),
+            _ptr_i8(np.ascontiguousarray(va.reshape(-1), dtype=np.int8)), K,
+            _ptr_f32(ya), float(act_floor),
             ctypes.byref(loss), grad.ctypes.data_as(PF32)))
         return float(loss.value), grad.reshape(self.n, self.d, 4)
 

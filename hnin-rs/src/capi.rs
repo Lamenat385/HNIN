@@ -340,6 +340,53 @@ pub unsafe extern "C" fn hnin_bptt_periodic(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hnin_eval_stream_codes(
+    net: *const HypercubeNet, codes: *const u8, b_count: usize,
+    vs: *const i8, k_count: usize, out: *mut i8,
+) -> i32 {
+    if net.is_null() { set_error("net null"); return -1; }
+    let net = &*net;
+    let res = inp_u8(codes, b_count * net.n * net.d).and_then(|c| {
+        inp(vs, k_count * net.p).and_then(|v| net.eval_stream_codes_batch(c, b_count, v))
+    });
+    let out_len = b_count * k_count * net.q;
+    match res.and_then(|y| out_mut(out, out_len).map(|o| o.copy_from_slice(&y))) {
+        Ok(()) => 0,
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hnin_bptt_stream(
+    net: *const HypercubeNet, codes: *const u8, vs: *const i8, k_count: usize,
+    ys: *const f32, act_floor: f32, loss_out: *mut f64, grad_out: *mut f32,
+) -> i32 {
+    if net.is_null() || loss_out.is_null() {
+        set_error("null pointer"); return -1;
+    }
+    let net = &*net;
+    let res = inp_u8(codes, net.n * net.d).and_then(|c| {
+        inp(vs, k_count * net.p).and_then(|v| {
+            inp_f32(ys, k_count * net.q).and_then(|y| {
+                net.bptt_stream_batch(c, v, y, act_floor)
+            })
+        })
+    });
+    match res {
+        Ok((loss, grad)) => {
+            let g = match out_mut(grad_out, grad.len()) {
+                Ok(g) => g,
+                Err(e) => { set_error(e); return -1; }
+            };
+            g.copy_from_slice(&grad);
+            *loss_out = loss;
+            0
+        }
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hnin_rmse_code(
     net: *const HypercubeNet, code: *const u8, vs: *const i8, p_count: usize,
     ys: *const f32, score_out: *mut f64,

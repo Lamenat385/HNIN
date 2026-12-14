@@ -558,6 +558,88 @@ impl HypercubeNet {
         Ok(out)
     }
 
+    /// Батчевый точный проход режима 3: B кодов на одном входном потоке vs (K*p).
+    /// Результат B*K*q; выход y_k читается в момент M+kN.
+    pub fn eval_stream_codes_batch(
+        &self, codes_batch: &[u8], b_count: usize, vs: &[i8],
+    ) -> Result<Vec<i8>, String> {
+        let code_len = self.n * self.d;
+        if codes_batch.len() != b_count * code_len {
+            return Err("неверная длина codes_batch".into());
+        }
+        if vs.len() % self.p != 0 {
+            return Err("длина vs должна быть кратна p".into());
+        }
+        let k_count = vs.len() / self.p;
+        let n = self.n;
+        let q = self.q;
+        let out_len = b_count * k_count * q;
+        let mut out = vec![0i8; out_len];
+        if out_len == 0 {
+            return Ok(out);
+        }
+        let t_end = self.delay + (k_count - 1) * self.period;
+        let d = self.d;
+        let work = b_count * (t_end + 1) * n * d;
+        let threads = if work >= 2_000_000 && b_count > 1 {
+            std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1)
+                .min(b_count)
+        } else {
+            1
+        };
+        let run_codes = |codes_chunk: &[u8], out_chunk: &mut [i8], bb: usize| {
+            let mut xt = vec![0i8; n];
+            let mut s = vec![0i32; n];
+            let mut next = vec![0i8; n];
+            let mut x = vec![0i8; n];
+            let mut u = vec![0i8; n];
+            for b in 0..bb {
+                let codes = &codes_chunk[b * code_len..(b + 1) * code_len];
+                x.fill(0);
+                for t in 0..=t_end {
+                    if t >= self.delay && (t - self.delay) % self.period == 0 {
+                        let k = (t - self.delay) / self.period;
+                        if k < k_count {
+                            let base = (b * k_count + k) * q;
+                            for (oj, &o) in self.outputs.iter().enumerate() {
+                                out_chunk[base + oj] = x[o];
+                            }
+                        }
+                    }
+                    if t == t_end {
+                        break;
+                    }
+                    u.fill(0);
+                    if t % self.period == 0 {
+                        let k = t / self.period;
+                        if k < k_count {
+                            for j in 0..self.p {
+                                u[self.inputs[j]] = vs[k * self.p + j];
+                            }
+                        }
+                    }
+                    self.tick_into(&x, &u, codes, &mut xt, &mut s, &mut next);
+                    x.copy_from_slice(&next);
+                }
+            }
+        };
+        if threads <= 1 {
+            run_codes(codes_batch, &mut out, b_count);
+        } else {
+            let chunk_b = (b_count + threads - 1) / threads;
+            let out_chunk_len = chunk_b * k_count * q;
+            std::thread::scope(|scope| {
+                let code_chunks = codes_batch.chunks(chunk_b * code_len);
+                let out_chunks = out.chunks_mut(out_chunk_len);
+                for (cb, ob) in code_chunks.zip(out_chunks) {
+                    let bb = cb.len() / code_len;
+                    scope.spawn(move || run_codes(cb, ob, bb));
+                }
+            });
+        }
+        Ok(out)
+    }
+
     /// MSE/q для B кодов на P примерах (p=1, q может быть >1).
     pub fn loss_codes_batch(&self, codes_batch: &[u8], b_count: usize, vs: &[i8], ys: &[f32]) -> Result<Vec<f64>, String> {
         if ys.len() != vs.len() * self.q {

@@ -108,7 +108,7 @@ print(ens.selected_k, ens.val_rmse, [m.score for m in ens.members])
 ens.close()
 ```
 
-`HypercubeNet` экспортирует методы `weights`, `bits`, `set_masters_from_codes`, `infer`, `periodic`, `stream`, `eval_codes`, `eval_periodic_codes`, `rmse_code`, `bptt_periodic`, `memetic_ga`, `ste_descent`, `refine_pairs` (возвращает число ходов), `fit`, `fit_periodic`, `fit_mode1` и `train_ensemble`. `eval_periodic_codes` выполняет батчевый точный проход режима 2 для кодов, входов и числа выходов (крупные батчи распараллеливаются по кодам через `std::thread::scope`), а `bptt_periodic` — STE-BPTT по кодам режима 2 с необязательными весами выходов. Если `libhnin_rs.so` не найдена при импорте, обёртка пытается собрать её через `cargo build --release`; путь можно задать переменной `HNIN_RS_LIB`.
+`HypercubeNet` экспортирует методы `weights`, `bits`, `set_masters_from_codes`, `infer`, `periodic`, `stream`, `eval_codes`, `eval_periodic_codes`, `eval_stream_codes`, `rmse_code`, `bptt_periodic`, `bptt_stream`, `memetic_ga`, `ste_descent`, `refine_pairs` (возвращает число ходов), `fit`, `fit_periodic`, `fit_mode1` и `train_ensemble`. `eval_periodic_codes` выполняет батчевый точный проход режима 2 для кодов, входов и числа выходов, `eval_stream_codes` — батчевый проход режима 3 по кодам и входному потоку (крупные батчи распараллеливаются по кодам через `std::thread::scope`); `bptt_periodic` и `bptt_stream` — STE-BPTT по кодам для режимов 2 и 3. Если `libhnin_rs.so` не найдена при импорте, обёртка пытается собрать её через `cargo build --release`; путь можно задать переменной `HNIN_RS_LIB`.
 
 ## Проверка
 

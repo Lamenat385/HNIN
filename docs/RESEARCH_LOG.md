@@ -23,6 +23,7 @@
 | [`task_mode2.ipynb`](../notebooks/task_mode2.ipynb) | E9, E10 | режим 2: синусоида по периоду и сумма синусов |
 | [`task_mode2_shifted.ipynb`](../notebooks/task_mode2_shifted.ipynb) | E11, E12 | режим 2 с большими `N`/`M` и положительным сдвигом |
 | [`task_mode2_order_d.ipynb`](../notebooks/task_mode2_order_d.ipynb) | E13, E14 | режим 2 с `N`/`M` порядка `d` и положительным сдвигом |
+| [`task_mode3_denoise.ipynb`](../notebooks/task_mode3_denoise.ipynb) | E15 | режим 3: очистка зашумлённой синусоиды |
 
 ## 2. Сводка ключевых результатов
 
@@ -43,6 +44,7 @@
 | E12 | Режим 2: сумма 4 сдвинутых синусоид, `N=62`, `M=64` | `small` лучший по val; цель `Σ(15+12·sin)` | 12.88–15.61 | 13.48/16.79/17.18 | 11.20–13.69 | 0.332–0.589 | [task_mode2_shifted.ipynb](../notebooks/task_mode2_shifted.ipynb) |
 | E13 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N` — ближайшее чётное к `d`, `M=d`; задача 1 | 34.63–35.06 | 34.44/41.18/35.03 | 30.74–33.37 | -0.386–0.030 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 | E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
+| E15 | Режим 3: очистка шумной синусоиды | `d=4`, `N=M=4`, `σ=30`, GA+STE; шумовой baseline test RMSE 28.88 | 22.23 | 21.80 | 17.05 | 0.8518 | [task_mode3_denoise.ipynb](../notebooks/task_mode3_denoise.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -233,14 +235,30 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 **Вывод.** `N,M` порядка `d` не дают улучшения относительно больших `N,M`: задача 1 остаётся около константы, задача 2 сильно переобучается на маленькой validation и проваливается на тесте. Результаты ограничены одним seed и указанными разбиениями.
 
-## 11. Инфраструктурные проверки и ограничения сессии
+## 11. E15: режим 3 — очистка зашумлённой синусоиды
+
+**Постановка.** `task_mode3_denoise.ipynb`: режим 3 (`stream`) — входная последовательность подаётся в такты `k·N`, состояние сохраняется, выход `y_k` читается в момент `M+k·N`. Чистый сигнал `c_k=round(80·sin(2πk/32))`, `k=0..127`; вход `v_k=clip(round(c_k+ε_k),-128,127)`, `ε_k~N(0,σ²)`, `σ=30`. Отдельные шумовые реализации: 4 train (`seed=100..103`), 4 val (`200..203`), 4 test (`300..303`), одинаковые чистая синусоида и фаза, независимый шум. Шумовая RMSE на тесте `28.88`, нулевая `56.62`.
+
+**Реализация.** В Rust-ядро и `hnin_rs` добавлены батчевый точный проход режима 3 `eval_stream_codes` (крупные батчи распараллеливаются по кодам) и STE-BPTT по коду `bptt_stream`; через C ABI — `hnin_eval_stream_codes`, `hnin_bptt_stream`. Проверено совпадение `eval_stream_codes` с `stream` и ошибки `bptt_stream` с точным проходом. Обучение — меметический GA (`d=4`, `p=q=1`, `pop=48`, `generations=150`, `elite=4`, `mutation_max=4`, `local_top=1`, `local_steps=2`, `immigrants=4`, `seed=0`) с локальной доводкой по STE-BPTT; fitness/доводка по train, checkpoint по val.
+
+**Результаты (`d=4`, варианты `N=M`):**
+
+| `N=M` | Train RMSE | Val RMSE | Test RMSE | Test MAE | Test R² | Время |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 31.30 | 29.80 | 33.52 | 25.51 | 0.6495 | 1.9 с |
+| 4 | 22.15 | 22.23 | 21.80 | 17.05 | 0.8518 | 3.6 с |
+| 6 | 29.41 | 29.04 | 30.96 | 24.15 | 0.7011 | 2.4 с |
+
+**Вывод.** Лучший по validation `N=M=4` даёт test RMSE `21.80` (`MAE 17.05`, `R²=0.8518`) и заметно превосходит шумовой вход (`28.88`) и ноль (`56.62`): режим 3 выполняет частичную очистку синусоиды. `N=M=2,6` не превосходят шумовой baseline. В предварительных запусках при `σ=10..15` сеть тоже не превосходила шумовой baseline (например, при `σ=10`, `amp=80`, `N=M=4` test RMSE около `15.3` против шумовой `9.8`); при `σ=30` и длине 128 эффект фильтрации появляется. Ограничения: одна частота/фаза, один seed, малая длина, точность далека от идеальной.
+
+## 12. Инфраструктурные проверки и ограничения сессии
 
 - Встроенная самопроверка Python (`python hnin.py selftest`) и Rust (`hnin-rs selftest`) проходят; проверены точная арифметика, совпадение такта с эталоном, режимы, BPTT, градиент, `place`, `memetic_ga`.
-- Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
+- Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
 - Удалены устаревшие методы Python-ядра `refine_channels`, `polish`, `basin_hop`, `qround`, `_loss_mode1`; документация консолидирована в `README.md` и `TRAINING.md`.
 - Ограничения результатов: малые выборки (51 val / 51 test в задачах синусоиды), высокая дисперсия GA по seed, отсутствие полноценного обучения на `d=10`, HNIN уступает классическому MLP на гладкой одномерной регрессии; результаты не следует обобщать за пределы указанных конфигураций.
 
-## 12. Воспроизведение
+## 13. Воспроизведение
 
 ```bash
 # Python-ядро и самопроверка
@@ -253,7 +271,7 @@ cargo build --release
 ./target/release/hnin-rs train-sine --max-k 8
 
 # Ноутбуки (используют hnin_rs)
-jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb
+jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb
 ```
 
 Связанные документы: `README.md`, `TRAINING.md`, `docs/GA_NOTES.md`, `docs/TR_SBPTT.md`, `hnin-rs/README.md`.
