@@ -221,6 +221,149 @@ impl HypercubeNet {
         Ok((loss, grad))
     }
 
+    /// Батчевый STE-BPTT режима 2: B нет, коды одни; P входов, count выходов.
+    /// Возвращает MSE по всем выходам и градиент по 4nd битам (как master).
+    pub fn bptt_periodic_batch(
+        &self, codes: &[u8], vs: &[i8], ys: &[f32], count: usize, act_floor: f32,
+        weights: Option<&[f32]>,
+    ) -> Result<(f64, Vec<f32>), String> {
+        let ch_count = self.n * self.d;
+        if codes.len() != ch_count {
+            return Err("неверная длина codes".into());
+        }
+        if vs.len() % self.p != 0 {
+            return Err("длина vs должна быть кратна p".into());
+        }
+        let p_count = vs.len() / self.p;
+        let q = self.q;
+        if ys.len() != p_count * count * q {
+            return Err("неверная длина ys".into());
+        }
+        if let Some(w) = weights {
+            if w.len() != ys.len() {
+                return Err("неверная длина weights".into());
+            }
+        }
+        if count == 0 || p_count == 0 {
+            return Err("нужны непустые vs и count".into());
+        }
+        let n = self.n;
+        let d = self.d;
+        let bits = HypercubeNet::code_bits_static(codes);
+        let (sgn_i, c1_i, m_i, sgn, c1, mf, scale) = channel_params(&bits, ch_count);
+        let t_len = self.delay + (count - 1) * self.period;
+        // Cache pre/s для каждого примера и такта.
+        let mut pre_all = vec![0f32; p_count * t_len * ch_count];
+        let mut s_all = vec![0f32; p_count * t_len * n];
+        let mut gx = vec![0f32; p_count * (t_len + 1) * n];
+        let mut x = vec![0i8; n];
+        let mut u = vec![0i8; n];
+        let mut xt = vec![0i8; n];
+        let mut s_acc = vec![0i32; n];
+        let mut next = vec![0i8; n];
+        let denom = match weights {
+            Some(w) => w.iter().map(|&v| v as f64).sum::<f64>().max(1e-12),
+            None => (p_count * count * q) as f64,
+        };
+        let mut loss = 0.0f64;
+        let mut diff_out = vec![0f32; p_count * count * q];
+        for pi in 0..p_count {
+            x.fill(0);
+            for t in 0..=t_len {
+                if t >= self.delay && (t - self.delay) % self.period == 0 {
+                    let k_out = (t - self.delay) / self.period;
+                    if k_out < count {
+                        for oj in 0..q {
+                            let o = self.outputs[oj];
+                            let y_idx = (pi * count + k_out) * q + oj;
+                            let wi = weights.map(|w| w[y_idx]).unwrap_or(1.0);
+                            if wi == 0.0 {
+                                continue;
+                            }
+                            let diff = x[o] as f32 - ys[y_idx];
+                            diff_out[y_idx] = diff;
+                            loss += wi as f64 * (diff as f64) * (diff as f64);
+                            gx[(pi * (t_len + 1) + t) * n + o] +=
+                                2.0 * wi * diff / denom as f32;
+                        }
+                    }
+                }
+                if t == t_len {
+                    break;
+                }
+                u.fill(0);
+                if t == 0 {
+                    for j in 0..self.p {
+                        u[self.inputs[j]] = vs[pi * self.p + j];
+                    }
+                }
+                for i in 0..n {
+                    xt[i] = clip8_i32(x[i] as i32 + u[i] as i32);
+                }
+                s_acc.fill(0);
+                let pre_base = (pi * t_len + t) * ch_count;
+                for j in 0..n {
+                    let xtj = xt[j] as i32;
+                    for k in 0..d {
+                        let ch = j * d + k;
+                        let m = m_i[ch] as i32;
+                        let pre_i = if c1_i[ch] == 0 { xtj << m } else { xtj >> m };
+                        pre_all[pre_base + ch] = pre_i as f32;
+                        let a = clip8_i32(sgn_i[ch] as i32 * pre_i);
+                        s_acc[j ^ (1usize << k)] += a as i32;
+                    }
+                }
+                let cs_base = (pi * t_len + t) * n;
+                for i in 0..n {
+                    let z = s_acc[i].clamp(-128, 127);
+                    s_all[cs_base + i] = z as f32;
+                    next[i] = act8_i32(z);
+                }
+                x.copy_from_slice(&next);
+            }
+        }
+        loss /= denom;
+        let mut grad = vec![0f32; ch_count * 4];
+        for pi in 0..p_count {
+            for t in (1..=t_len).rev() {
+                let cs_base = (pi * t_len + t - 1) * n;
+                let pre_base = (pi * t_len + t - 1) * ch_count;
+                let gx_t = &gx[(pi * (t_len + 1) + t) * n..(pi * (t_len + 1) + t + 1) * n];
+                let mut gs = vec![0f32; n];
+                for i in 0..n {
+                    let a = s_all[cs_base + i].abs().max(act_floor) / 64.0;
+                    gs[i] = gx_t[i] * a;
+                }
+                let gx_prev_base = (pi * (t_len + 1) + t - 1) * n;
+                for j in 0..n {
+                    for k in 0..d {
+                        let ch = j * d + k;
+                        let target = j ^ (1usize << k);
+                        let da = gs[target];
+                        if da == 0.0 {
+                            continue;
+                        }
+                        let pr = pre_all[pre_base + ch];
+                        let raw_a = sgn[ch] * pr;
+                        let gi = ch * 4;
+                        grad[gi] += -2.0 * pr * da;
+                        grad[gi + 1] += -2.0 * mf[ch] * LN2 * raw_a * da;
+                        grad[gi + 2] += (1.0 - 2.0 * c1[ch]) * LN2 * raw_a * da;
+                        grad[gi + 3] += 2.0 * (1.0 - 2.0 * c1[ch]) * LN2 * raw_a * da;
+                        gx[gx_prev_base + j] += da * sgn[ch] * scale[ch];
+                    }
+                }
+                for j in 0..n {
+                    gx[gx_prev_base + j] = gx[gx_prev_base + j].clamp(-1.0e4, 1.0e4);
+                }
+            }
+        }
+        for g in grad.iter_mut() {
+            *g = g.clamp(-1.0e6, 1.0e6);
+        }
+        Ok((loss, grad))
+    }
+
     fn forward_sched(&self, u_by: &[Vec<i8>]) -> Result<(Vec<Vec<i8>>, Vec<CacheSingle>), String> {
         let n = self.n;
         let d = self.d;

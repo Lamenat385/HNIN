@@ -158,6 +158,8 @@ def _configure(lib: ctypes.CDLL) -> None:
     proto("hnin_periodic", c_i32, c_vp, PI8, c_size, PI8)
     proto("hnin_stream", c_i32, c_vp, PI8, c_size, PI8)
     proto("hnin_eval_codes_scalar", c_i32, c_vp, PU8, c_size, PI8, c_size, PI8)
+    proto("hnin_eval_periodic_codes", c_i32, c_vp, PU8, c_size, PI8, c_size, c_size, PI8)
+    proto("hnin_bptt_periodic", c_i32, c_vp, PU8, PI8, c_size, PF32, PF32, c_size, c_f32, PF64, PF32)
     proto("hnin_rmse_code", c_i32, c_vp, PU8, PI8, c_size, PF32, PF64)
     proto("hnin_memetic_ga", c_i32, c_vp, PI8, PF32, c_size, PI8, PF32, c_size,
           ctypes.POINTER(_CGaConfig), PF64, PU8)
@@ -489,6 +491,63 @@ class HypercubeNet:
         if self.q == 1:
             return out.reshape(B, P)
         return out.reshape(B, P, self.q)
+
+    def eval_periodic_codes(self, codes, vs, count: int) -> np.ndarray:
+        """Батчевый прямой проход режима 2: коды (B,n,d), входы (P,) или (P,p), count выходов."""
+        ptr = self._ensure()
+        ca = _as_u8_codes(codes, "codes")
+        if ca.ndim == 2:
+            ca = ca[None]
+        if ca.ndim != 3 or ca.shape[1:] != (self.n, self.d):
+            raise ValueError(f"codes должен иметь форму (B, {self.n}, {self.d})")
+        va = _as_i8(vs, "vs")
+        if self.p == 1 and va.ndim == 1:
+            va = va.reshape(-1, 1)
+        if va.ndim != 2 or va.shape[1] != self.p:
+            raise ValueError(f"vs должен иметь форму (P, {self.p})")
+        if count < 0:
+            raise ValueError("count должен быть >= 0")
+        B, P = ca.shape[0], va.shape[0]
+        flat_c = np.ascontiguousarray(ca.reshape(-1), dtype=np.uint8)
+        flat_v = np.ascontiguousarray(va.reshape(-1), dtype=np.int8)
+        out = np.empty(B * P * int(count) * self.q, dtype=np.int8)
+        _check(_LIB.hnin_eval_periodic_codes(
+            ptr, _ptr_u8(flat_c), B, _ptr_i8(flat_v), P, int(count), _ptr_i8(out)))
+        out = out.reshape(B, P, int(count), self.q)
+        if self.q == 1:
+            return out[..., 0]
+        return out
+
+    def bptt_periodic(self, codes, vs, ys, count: int, act_floor: float = 8.0, weights=None):
+        """STE-BPTT режима 2 по кодам (n,d): возвращает (MSE, grad (n,d,4))."""
+        ptr = self._ensure()
+        ca = _as_u8_codes(codes, "codes")
+        if ca.shape != (self.n, self.d):
+            raise ValueError(f"codes должен иметь форму ({self.n}, {self.d})")
+        va = _as_i8(vs, "vs")
+        if self.p == 1 and va.ndim == 1:
+            va = va.reshape(-1, 1)
+        if va.ndim != 2 or va.shape[1] != self.p:
+            raise ValueError(f"vs должен иметь форму (P, {self.p})")
+        P = va.shape[0]
+        ya = _as_f32(ys, "ys")
+        if ya.size != P * int(count) * self.q:
+            raise ValueError("неверная форма ys")
+        if weights is not None:
+            wa = _as_f32(weights, "weights")
+            if wa.size != ya.size:
+                raise ValueError("неверная форма weights")
+            w_ptr = wa.ctypes.data_as(PF32)
+        else:
+            w_ptr = None
+        loss = ctypes.c_double()
+        grad = np.empty(self.n * self.d * 4, dtype=np.float32)
+        _check(_LIB.hnin_bptt_periodic(
+            ptr, _ptr_u8(np.ascontiguousarray(ca.reshape(-1), dtype=np.uint8)),
+            _ptr_i8(np.ascontiguousarray(va.reshape(-1), dtype=np.int8)), P,
+            _ptr_f32(ya), w_ptr, int(count), float(act_floor),
+            ctypes.byref(loss), grad.ctypes.data_as(PF32)))
+        return float(loss.value), grad.reshape(self.n, self.d, 4)
 
     def rmse_code(self, codes, vs, ys) -> float:
         ptr = self._ensure()

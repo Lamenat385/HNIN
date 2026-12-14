@@ -286,6 +286,60 @@ pub unsafe extern "C" fn hnin_eval_codes_scalar(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hnin_eval_periodic_codes(
+    net: *const HypercubeNet, codes: *const u8, b_count: usize,
+    vs: *const i8, p_count: usize, count: usize, out: *mut i8,
+) -> i32 {
+    if net.is_null() { set_error("net null"); return -1; }
+    let net = &*net;
+    let res = inp_u8(codes, b_count * net.n * net.d)
+        .and_then(|c| inp(vs, p_count * net.p).and_then(|v| {
+            net.eval_periodic_codes_batch(c, b_count, v, count)
+        }));
+    let out_len = b_count * p_count * count * net.q;
+    match res.and_then(|y| out_mut(out, out_len).map(|o| o.copy_from_slice(&y))) {
+        Ok(()) => 0,
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hnin_bptt_periodic(
+    net: *const HypercubeNet, codes: *const u8, vs: *const i8, p_count: usize,
+    ys: *const f32, weights: *const f32, count: usize, act_floor: f32,
+    loss_out: *mut f64, grad_out: *mut f32,
+) -> i32 {
+    if net.is_null() || loss_out.is_null() {
+        set_error("null pointer"); return -1;
+    }
+    let net = &*net;
+    let res = inp_u8(codes, net.n * net.d).and_then(|c| {
+        inp(vs, p_count * net.p).and_then(|v| {
+            inp_f32(ys, p_count * count * net.q).and_then(|y| {
+                let w = if weights.is_null() {
+                    None
+                } else {
+                    Some(inp_f32(weights, p_count * count * net.q)?)
+                };
+                net.bptt_periodic_batch(c, v, y, count, act_floor, w)
+            })
+        })
+    });
+    match res {
+        Ok((loss, grad)) => {
+            let g = match out_mut(grad_out, grad.len()) {
+                Ok(g) => g,
+                Err(e) => { set_error(e); return -1; }
+            };
+            g.copy_from_slice(&grad);
+            *loss_out = loss;
+            0
+        }
+        Err(e) => { set_error(e); -1 }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hnin_rmse_code(
     net: *const HypercubeNet, code: *const u8, vs: *const i8, p_count: usize,
     ys: *const f32, score_out: *mut f64,

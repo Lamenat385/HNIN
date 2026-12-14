@@ -474,6 +474,63 @@ impl HypercubeNet {
         Ok(out)
     }
 
+    /// Батчевый точный проход режима 2: B кодов, P входов, count выходов на вход.
+    /// codes_batch: B*n*d, vs: P*p, результат B*P*count*q.
+    pub fn eval_periodic_codes_batch(
+        &self, codes_batch: &[u8], b_count: usize, vs: &[i8], count: usize,
+    ) -> Result<Vec<i8>, String> {
+        let code_len = self.n * self.d;
+        if codes_batch.len() != b_count * code_len {
+            return Err("неверная длина codes_batch".into());
+        }
+        if vs.len() % self.p != 0 {
+            return Err("длина vs должна быть кратна p".into());
+        }
+        let p_count = vs.len() / self.p;
+        let n = self.n;
+        let q = self.q;
+        let out_len = b_count * p_count * count * q;
+        let mut out = vec![0i8; out_len];
+        let mut xt = vec![0i8; n];
+        let mut s = vec![0i32; n];
+        let mut next = vec![0i8; n];
+        let mut x = vec![0i8; n];
+        let mut u = vec![0i8; n];
+        let mut zero = vec![0i8; n];
+        let t_end = if count == 0 { 0 } else { self.delay + (count - 1) * self.period };
+        for b in 0..b_count {
+            let codes = &codes_batch[b * code_len..(b + 1) * code_len];
+            for pi in 0..p_count {
+                x.fill(0);
+                zero.fill(0);
+                let mut k_out = 0usize;
+                for t in 0..=t_end {
+                    if count > 0 && t >= self.delay && (t - self.delay) % self.period == 0 {
+                        let base = ((b * p_count + pi) * count + k_out) * q;
+                        for (oj, &o) in self.outputs.iter().enumerate() {
+                            out[base + oj] = x[o];
+                        }
+                        k_out += 1;
+                        if k_out >= count {
+                            break;
+                        }
+                    }
+                    if t == 0 {
+                        u.fill(0);
+                        for j in 0..self.p {
+                            u[self.inputs[j]] = vs[pi * self.p + j];
+                        }
+                    } else {
+                        u.copy_from_slice(&zero);
+                    }
+                    self.tick_into(&x, &u, codes, &mut xt, &mut s, &mut next);
+                    x.copy_from_slice(&next);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// MSE/q для B кодов на P примерах (p=1, q может быть >1).
     pub fn loss_codes_batch(&self, codes_batch: &[u8], b_count: usize, vs: &[i8], ys: &[f32]) -> Result<Vec<f64>, String> {
         if ys.len() != vs.len() * self.q {
