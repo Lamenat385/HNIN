@@ -65,6 +65,51 @@ cargo run --release -- train-task1
 
 Для сравнения: Python-реализация прежнего метода давала test RMSE `10.381`, Python `memetic_ga` — `9.835`.
 
+## Python-библиотека-обёртка
+
+Пакет находится в `python/hnin_rs/`, а для удобства импорта из корня репозитория добавлена ссылка `hnin_rs/`. Обёртка использует C ABI (`libhnin_rs.so`) через `ctypes`, без внешних зависимостей кроме NumPy.
+
+```bash
+cargo build --release
+PYTHONPATH=hnin-rs/python python -c "import hnin_rs; print(hnin_rs.library_path())"
+```
+
+Или из корня репозитория просто `python -c "import hnin_rs"`. Пакет также можно установить как библиотеку:
+
+```bash
+python -m pip install -e hnin-rs/python
+```
+
+Пример использования:
+
+```python
+import numpy as np
+from hnin_rs import HypercubeNet
+
+net = HypercubeNet(d=4, p=1, q=1, N=4, M=4, seed=0)
+y = net.infer(np.array([10], dtype=np.int8))
+ys = net.periodic(np.array([10], dtype=np.int8), count=4)
+out = net.stream(np.array([[10], [20], [30]], dtype=np.int8))
+codes = net.weights()
+net.set_masters_from_codes(codes)
+score, codes = net.memetic_ga(vs_train, ys_train, val=(vs_val, ys_val))
+
+# Параллельный ансамбль в Rust:
+ens = net.train_ensemble(
+    vs_train, ys_train, val=(vs_val, ys_val),
+    members=22, threads=22, max_k=8,
+    pop=64, generations=1000, screen_size=154, eval_size=154,
+    promote=16, local_top=4, local_steps=4,
+    local_budgets=(1, 4, 16, 64, 256), mutation_max=10,
+    immigrants=6, elite=6, patience=None,
+)
+pred = ens.predict(vs_test)
+print(ens.selected_k, ens.val_rmse, [m.score for m in ens.members])
+ens.close()
+```
+
+`HypercubeNet` экспортирует методы `weights`, `bits`, `set_masters_from_codes`, `infer`, `periodic`, `stream`, `eval_codes`, `rmse_code`, `memetic_ga`, `ste_descent`, `refine_pairs` (возвращает число ходов), `fit`, `fit_periodic`, `fit_mode1` и `train_ensemble`. Если `libhnin_rs.so` не найдена при импорте, обёртка пытается собрать её через `cargo build --release`; путь можно задать переменной `HNIN_RS_LIB`.
+
 ## Проверка
 
 ```bash
