@@ -112,7 +112,7 @@
 
 ## 6. Результат эксперимента на составной синусоиде
 
-В `task_sine_ga.ipynb` меметический GA сравнивался с прежним методом на `d=4`, `N=M=4`, разбиении 154/51/51:
+В [task_sine_ga.ipynb](../notebooks/task_sine_ga.ipynb) меметический GA сравнивался с прежним методом на `d=4`, `N=M=4`, разбиении 154/51/51:
 
 - прежний метод: test RMSE `10.381`, MAE `7.789`, `R²=0.9556`, val RMSE `9.936`;
 - `memetic_ga` через `hnin_rs` с расширенными параметрами (`pop=64`, `generations=1000`, `screen_size=154`, `eval_size=154`, `promote=16`, `local_top=4`, `local_steps=4`, `local_budgets=(1,4,16,64,256)`, `mutation_max=10`, `immigrants=6`, `elite=6`, `patience=None`, 10 seed): выбранный по валидации seed 0 дал val RMSE `7.770`, test RMSE `12.282`, MAE `8.377`, `R²=0.9379`, train RMSE `10.454`; один запуск около `12 с` против `58 с`, суммарно 10 seed `116.9 с`;

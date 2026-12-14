@@ -10,25 +10,39 @@
 - HNIN: гиперкуб `d`, `n=2^d` нейронов, 4-битные коды каналов, точная `int8`/`int32` арифметика. Основной протокол: train/val/test фиксируются заранее, модель/checkpoint/`top_k` выбираются по validation RMSE.
 - Воспроизводимость: все seed зафиксированы, коды и метрики сохранены в ноутбуках; Rust-ядро доступно через Python-библиотеку `hnin_rs` и CLI `hnin-rs`.
 
+### Ноутбуки экспериментов
+
+Все ноутбуки вынесены в папку [`notebooks/`](../notebooks) и связаны с журналом:
+
+| Ноутбук | Эксперименты | Содержание |
+| --- | --- | --- |
+| [`task1_wide.ipynb`](../notebooks/task1_wide.ipynb) | E1 | задача 1: полином седьмой степени без сдвига |
+| [`task_sine.ipynb`](../notebooks/task_sine.ipynb) | E2 | составная синусоида, прежний метод |
+| [`task_sine_ga.ipynb`](../notebooks/task_sine_ga.ipynb) | E3, E5 | сравнение `memetic_ga` и прежнего метода |
+| [`task_sine_mlp.ipynb`](../notebooks/task_sine_mlp.ipynb) | E6–E8 | HNIN-ансамбль против классического MLP с квантованным выходом |
+| [`task_mode2.ipynb`](../notebooks/task_mode2.ipynb) | E9, E10 | режим 2: синусоида по периоду и сумма синусов |
+| [`task_mode2_shifted.ipynb`](../notebooks/task_mode2_shifted.ipynb) | E11, E12 | режим 2 с большими `N`/`M` и положительным сдвигом |
+| [`task_mode2_order_d.ipynb`](../notebooks/task_mode2_order_d.ipynb) | E13, E14 | режим 2 с `N`/`M` порядка `d` и положительным сдвигом |
+
 ## 2. Сводка ключевых результатов
 
 | ID | Эксперимент | Конфигурация / модель | Val RMSE | Test RMSE | Test MAE | Test R² | Артефакт |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| E1 | Задача 1: полином без сдвига | HNIN `d=3`, `N=M=3`, `ste_descent` + `refine_pairs` | 2.664 | 2.687 | 2.108 | 0.9289 | `task1_wide.ipynb` |
+| E1 | Задача 1: полином без сдвига | HNIN `d=3`, `N=M=3`, `ste_descent` + `refine_pairs` | 2.664 | 2.687 | 2.108 | 0.9289 | [task1_wide.ipynb](../notebooks/task1_wide.ipynb) |
 | E1a | Задача 1 до удаления сдвига (исходный baseline) | HNIN `d=3`, `N=M=3`, кодирование `20x+16` | 0.883 | 0.887 | 0.706 | 0.9923 | история репозитория |
-| E2 | Составная синусоида, прежний метод | HNIN `d=4`, `N=M=4`, random search 20k + `ste_descent` + `refine_pairs` | 9.936 | 10.381 | 7.789 | 0.9556 | `task_sine.ipynb` |
-| E3 | Синусоида, `memetic_ga` (Python-ядро, расширенные параметры) | 10 seed, выбран seed 2 по val | 7.415 | 9.835 | 7.227 | 0.9602 | предыдущая версия `task_sine_ga.ipynb` |
+| E2 | Составная синусоида, прежний метод | HNIN `d=4`, `N=M=4`, random search 20k + `ste_descent` + `refine_pairs` | 9.936 | 10.381 | 7.789 | 0.9556 | [task_sine.ipynb](../notebooks/task_sine.ipynb) |
+| E3 | Синусоида, `memetic_ga` (Python-ядро, расширенные параметры) | 10 seed, выбран seed 2 по val | 7.415 | 9.835 | 7.227 | 0.9602 | предыдущая версия [task_sine_ga.ipynb](../notebooks/task_sine_ga.ipynb) |
 | E4 | Синусоида, Rust-ансамбль (CLI, раскладка Rust RNG) | 44 участника, 22 потока, `top_k=6` | 4.584 | 5.829 | 4.154 | 0.9861 | `hnin-rs` CLI |
-| E5 | Синусоида, `memetic_ga` через `hnin_rs` (wrapper, numpy split) | 10 seed, выбран seed 0 по val | 7.770 | 12.282 | 8.377 | 0.9379 | текущий `task_sine_ga.ipynb` |
-| E6 | HNIN-ансамбль на том же numpy split | 44 участника `hnin_rs`, `top_k=7` | 4.831 | 6.506 | 4.385 | 0.9826 | `task_sine_mlp.ipynb` |
-| E7 | Классический MLP, сырой вещественный выход | `1→32 tanh→1`, 10 seed, выбран по val | 0.374 | 0.501 | 0.413 | 0.9999 | первый прогон `task_sine_mlp.ipynb` |
-| E8 | Классический MLP, квантованный выход `int8` | `1→32 tanh→1`, 10 seed, выбран по val | 0.447 | 0.509 | 0.417 | 0.9999 | текущий `task_sine_mlp.ipynb` |
-| E9 | Режим 2: синусоида по периоду `P∈10..30` | `large`, `d=6`, `N=2`, `M=2`, GA+STE (лучший val) | 66.75 | 67.51 | 59.17 | 0.0655 | `task_mode2.ipynb` |
-| E10 | Режим 2: сумма синусоид с периодами `[2,3,5,7]` | `small`, `d=4`, `p=4`, `N=M=1`, GA+STE (лучший val) | 28.02 | 35.46 | 28.77 | 0.3708 | `task_mode2.ipynb` |
-| E11 | Режим 2: синусоида по периоду, положительный сдвиг, большие `N/M` | `small`/`normal`/`large`, `N=62`, `M=64/63`, цель `60+50·sin` | 34.55–35.08 | 34.98–35.43 | 31.13–31.31 | ≈0 | `task_mode2_shifted.ipynb` |
-| E12 | Режим 2: сумма 4 сдвинутых синусоид, `N=62`, `M=64` | `small` лучший по val; цель `Σ(15+12·sin)` | 12.88–15.61 | 13.48/16.79/17.18 | 11.20–13.69 | 0.332–0.589 | `task_mode2_shifted.ipynb` |
-| E13 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N` — ближайшее чётное к `d`, `M=d`; задача 1 | 34.63–35.06 | 34.44/41.18/35.03 | 30.74–33.37 | -0.386–0.030 | `task_mode2_order_d.ipynb` |
-| E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | `task_mode2_order_d.ipynb` |
+| E5 | Синусоида, `memetic_ga` через `hnin_rs` (wrapper, numpy split) | 10 seed, выбран seed 0 по val | 7.770 | 12.282 | 8.377 | 0.9379 | текущий [task_sine_ga.ipynb](../notebooks/task_sine_ga.ipynb) |
+| E6 | HNIN-ансамбль на том же numpy split | 44 участника `hnin_rs`, `top_k=7` | 4.831 | 6.506 | 4.385 | 0.9826 | [task_sine_mlp.ipynb](../notebooks/task_sine_mlp.ipynb) |
+| E7 | Классический MLP, сырой вещественный выход | `1→32 tanh→1`, 10 seed, выбран по val | 0.374 | 0.501 | 0.413 | 0.9999 | первый прогон [task_sine_mlp.ipynb](../notebooks/task_sine_mlp.ipynb) |
+| E8 | Классический MLP, квантованный выход `int8` | `1→32 tanh→1`, 10 seed, выбран по val | 0.447 | 0.509 | 0.417 | 0.9999 | текущий [task_sine_mlp.ipynb](../notebooks/task_sine_mlp.ipynb) |
+| E9 | Режим 2: синусоида по периоду `P∈10..30` | `large`, `d=6`, `N=2`, `M=2`, GA+STE (лучший val) | 66.75 | 67.51 | 59.17 | 0.0655 | [task_mode2.ipynb](../notebooks/task_mode2.ipynb) |
+| E10 | Режим 2: сумма синусоид с периодами `[2,3,5,7]` | `small`, `d=4`, `p=4`, `N=M=1`, GA+STE (лучший val) | 28.02 | 35.46 | 28.77 | 0.3708 | [task_mode2.ipynb](../notebooks/task_mode2.ipynb) |
+| E11 | Режим 2: синусоида по периоду, положительный сдвиг, большие `N/M` | `small`/`normal`/`large`, `N=62`, `M=64/63`, цель `60+50·sin` | 34.55–35.08 | 34.98–35.43 | 31.13–31.31 | ≈0 | [task_mode2_shifted.ipynb](../notebooks/task_mode2_shifted.ipynb) |
+| E12 | Режим 2: сумма 4 сдвинутых синусоид, `N=62`, `M=64` | `small` лучший по val; цель `Σ(15+12·sin)` | 12.88–15.61 | 13.48/16.79/17.18 | 11.20–13.69 | 0.332–0.589 | [task_mode2_shifted.ipynb](../notebooks/task_mode2_shifted.ipynb) |
+| E13 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N` — ближайшее чётное к `d`, `M=d`; задача 1 | 34.63–35.06 | 34.44/41.18/35.03 | 30.74–33.37 | -0.386–0.030 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
+| E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -58,7 +72,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 `seed=2026`, split 154 train / 51 val / 51 test. Сеть `d=4`, `n=16`, `N=M=4`, режим 1. Обучение: случайный поиск 20 000 кодов (`seed=123`) на всех входах, затем до 20 стадий `ste_descent(max_steps=1, top=8)` и `refine_pairs(max_moves=1)` по калибровке из 154 точек с округлённой целью; checkpoint выбирается по RMSE на val.
 
-**Результат.** Checkpoint — стадия 18: val RMSE `9.936`, test RMSE `10.381`, test MAE `7.789`, test `R²=0.9556`, train RMSE `10.092`, val MAE `8.360`, train MAE `7.776`. Базовые решения на тесте: zero `49.280`, линейная через ноль `42.485`, лучшая аффинная `42.481`. Время выполнения через `hnin_rs` — около 58 с (в исходном Python-ядре — около 237 с). Сохранённые коды и графики — в `task_sine.ipynb`.
+**Результат.** Checkpoint — стадия 18: val RMSE `9.936`, test RMSE `10.381`, test MAE `7.789`, test `R²=0.9556`, train RMSE `10.092`, val MAE `8.360`, train MAE `7.776`. Базовые решения на тесте: zero `49.280`, линейная через ноль `42.485`, лучшая аффинная `42.481`. Время выполнения через `hnin_rs` — около 58 с (в исходном Python-ядре — около 237 с). Сохранённые коды и графики — в [task_sine.ipynb](../notebooks/task_sine.ipynb).
 
 ## 5. E3 и E5: меметический GA на синусоиде
 
@@ -75,7 +89,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 | `pop=64, generations=1000, screen=154, eval=154`, 10 seed | test RMSE `9.835..19.701`, среднее `14.575`, std `3.121` | выбран seed 2: val `7.415`, test RMSE `9.835`, MAE `7.227`, `R²=0.9602`, train RMSE `9.576`; суммарно 549 с |
 | `pop=64, generations=1000, screen=154, eval=154`, seed 0/1 отдельно | val `11.660`/`11.438`, test `11.310`/`12.257` | более длинная доводка не гарантирует улучшение |
 
-### 5.2. Итоговый запуск через `hnin_rs` (текущий `task_sine_ga.ipynb`)
+### 5.2. Итоговый запуск через `hnin_rs` (текущий [task_sine_ga.ipynb](../notebooks/task_sine_ga.ipynb))
 
 Параметры: `pop=64`, `generations=1000`, `screen_size=154`, `eval_size=154`, `promote=16`, `local_top=4`, `local_steps=4`, `local_budgets=(1,4,16,64,256)`, `mutation_max=10`, `immigrants=6`, `elite=6`, `patience=None`, 10 seed `0..9` через Rust-ядро `hnin_rs` на numpy-разбиении.
 
@@ -138,7 +152,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 | `normal` | 5 | 32 | 2 | 48 | 180 | 6 | 1 | 8 | 6 |
 | `large` | 6 | 64 | 2 | 64 | 240 | 8 | 2 | 10 | 8 |
 
-**E9, итоговые результаты (`task_mode2.ipynb`):**
+**E9, итоговые результаты ([task_mode2.ipynb](../notebooks/task_mode2.ipynb)):**
 
 | Вариант | Train RMSE | Val RMSE | Test RMSE | Test MAE | Test R² | Время |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -148,7 +162,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 Нулевое предсказание на тесте: RMSE `70.00`. Все варианты остаются около нулевого уровня; увеличение `d` и бюджета не решает задачу выбора одного из многих предельных циклов по входному импульсу.
 
-**E10, итоговые результаты (`task_mode2.ipynb`):**
+**E10, итоговые результаты ([task_mode2.ipynb](../notebooks/task_mode2.ipynb)):**
 
 | Вариант | Train RMSE | Val RMSE | Test RMSE | Test MAE | Test R² | Время |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -164,7 +178,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 ## 9. E11 и E12: режим 2 с большими `N`, `M` и положительным сдвигом
 
-**Постановка.** Продолжение E9/E10 в `task_mode2_shifted.ipynb`. Все синусоиды сдвинуты в положительную область `int8`:
+**Постановка.** Продолжение E9/E10 в [task_mode2_shifted.ipynb](../notebooks/task_mode2_shifted.ipynb). Все синусоиды сдвинуты в положительную область `int8`:
 
 - E11: цель `y_k(P)=round(60+50·sin(2πk/P))`, `P∈10..30`, диапазон `[10,110]`; то же разбиение периодов 15/3/3.
 - E12: вход `[2,3,5,7]` (`p=4`), цель `Σ_{p∈{2,3,5,7}} round(15+12·sin(2π(k+0.5)/p))`, каждая компонента в `[3,27]`, сумма в `[12,108]`; то же разбиение времени 140/35/35.
@@ -195,7 +209,7 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 ## 10. E13 и E14: `N` и `M` порядка `d`
 
-**Постановка.** В `task_mode2_order_d.ipynb` повторены E11/E12 с положительным сдвигом целей, но `N` и `M` уменьшены до порядка размера гиперкуба: `N` — ближайшее чётное к `d`, `M=d`, то есть `(N,M)=(4,4),(6,5),(6,6)` для `d=4,5,6`. Бюджеты те же, что в E11/E12 (один seed на вариант, выбор по validation).
+**Постановка.** В [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) повторены E11/E12 с положительным сдвигом целей, но `N` и `M` уменьшены до порядка размера гиперкуба: `N` — ближайшее чётное к `d`, `M=d`, то есть `(N,M)=(4,4),(6,5),(6,6)` для `d=4,5,6`. Бюджеты те же, что в E11/E12 (один seed на вариант, выбор по validation).
 
 **E13 (задача 1), результаты:**
 
@@ -239,7 +253,7 @@ cargo build --release
 ./target/release/hnin-rs train-sine --max-k 8
 
 # Ноутбуки (используют hnin_rs)
-jupyter execute --inplace task1_wide.ipynb task_sine.ipynb task_sine_ga.ipynb task_sine_mlp.ipynb task_mode2.ipynb task_mode2_shifted.ipynb task_mode2_order_d.ipynb
+jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb
 ```
 
 Связанные документы: `README.md`, `TRAINING.md`, `docs/GA_NOTES.md`, `docs/TR_SBPTT.md`, `hnin-rs/README.md`.
