@@ -24,6 +24,7 @@
 | [`task_mode2_shifted.ipynb`](../notebooks/task_mode2_shifted.ipynb) | E11, E12 | режим 2 с большими `N`/`M` и положительным сдвигом |
 | [`task_mode2_order_d.ipynb`](../notebooks/task_mode2_order_d.ipynb) | E13, E14 | режим 2 с `N`/`M` порядка `d` и положительным сдвигом |
 | [`task_mode3_denoise.ipynb`](../notebooks/task_mode3_denoise.ipynb) | E15 | режим 3: очистка зашумлённой синусоиды |
+| [`task_mode3_iterate.ipynb`](../notebooks/task_mode3_iterate.ipynb) | E16 | повторное применение модели E15 к её же выходу |
 
 ## 2. Сводка ключевых результатов
 
@@ -45,6 +46,7 @@
 | E13 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N` — ближайшее чётное к `d`, `M=d`; задача 1 | 34.63–35.06 | 34.44/41.18/35.03 | 30.74–33.37 | -0.386–0.030 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 | E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 | E15 | Режим 3: очистка шумной синусоиды | `d=4`, `N=M=4`, `σ=30`, GA+STE; шумовой baseline test RMSE 28.88 | 22.23 | 21.80 | 17.05 | 0.8518 | [task_mode3_denoise.ipynb](../notebooks/task_mode3_denoise.ipynb) |
+| E16 | Режим 3: применение модели E15 к своему выходу | 1 проход лучший; 2-й: reset RMSE 46.02 / continuous 25.22 | — | 21.80 (1-й) | 17.05 | 0.8518 | [task_mode3_iterate.ipynb](../notebooks/task_mode3_iterate.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -251,14 +253,29 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 **Вывод.** Лучший по validation `N=M=4` даёт test RMSE `21.80` (`MAE 17.05`, `R²=0.8518`) и заметно превосходит шумовой вход (`28.88`) и ноль (`56.62`): режим 3 выполняет частичную очистку синусоиды. `N=M=2,6` не превосходят шумовой baseline. В предварительных запусках при `σ=10..15` сеть тоже не превосходила шумовой baseline (например, при `σ=10`, `amp=80`, `N=M=4` test RMSE около `15.3` против шумовой `9.8`); при `σ=30` и длине 128 эффект фильтрации появляется. Ограничения: одна частота/фаза, один seed, малая длина, точность далека от идеальной.
 
-## 12. Инфраструктурные проверки и ограничения сессии
+## 12. E16: повторное применение модели режима 3 к собственному выходу
+
+**Постановка.** `task_mode3_iterate.ipynb`: детерминированно воспроизведена модель E15 (`d=4`, `N=M=4`, `val RMSE 22.226`) и применена к своему выходу. Два варианта: (1) сброс состояния между проходами (`stream` заново от нуля); (2) непрерывный поток — выход прошлого прохода дописывается к входному потоку без сброса состояния. Метрики на тех же 4 тестовых последовательностях.
+
+| Проход | Сброс: RMSE / MAE / R² | Непрерывный поток: RMSE / MAE / R² |
+| ---: | ---: | ---: |
+| 1 | 21.80 / 17.05 / 0.8518 | 21.80 / 17.05 / 0.8518 |
+| 2 | 46.02 / 32.81 / 0.3394 | 25.22 / 19.94 / 0.8016 |
+| 3 | 50.30 / 36.41 / 0.2110 | 32.11 / 25.03 / 0.6785 |
+| 4 | 52.11 / 39.28 / 0.1530 | 39.24 / 30.39 / 0.5197 |
+| 5 | 57.46 / 44.43 / -0.0297 | 46.12 / 35.85 / 0.3366 |
+| 6 | 67.69 / 54.26 / -0.4289 | 53.57 / 41.71 / 0.1050 |
+
+**Вывод.** Повторное применение не улучшает очистку: лучший результат — один проход `21.80` (шумовой вход `28.88`). При сбросе второй проход сразу хуже шумового входа (`46.02`); при непрерывном потоке деградация медленнее, но третий проход (`32.11`) уже хуже шумового входа. Модель не идемпотентна и обучена только на зашумлённом входе; её собственный выход имеет другое распределение. Для итеративного применения нужно обучать с шумом/искажением на выходе или вводить ограничение идемпотентности.
+
+## 13. Инфраструктурные проверки и ограничения сессии
 
 - Встроенная самопроверка Python (`python hnin.py selftest`) и Rust (`hnin-rs selftest`) проходят; проверены точная арифметика, совпадение такта с эталоном, режимы, BPTT, градиент, `place`, `memetic_ga`.
 - Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
 - Удалены устаревшие методы Python-ядра `refine_channels`, `polish`, `basin_hop`, `qround`, `_loss_mode1`; документация консолидирована в `README.md` и `TRAINING.md`.
 - Ограничения результатов: малые выборки (51 val / 51 test в задачах синусоиды), высокая дисперсия GA по seed, отсутствие полноценного обучения на `d=10`, HNIN уступает классическому MLP на гладкой одномерной регрессии; результаты не следует обобщать за пределы указанных конфигураций.
 
-## 13. Воспроизведение
+## 14. Воспроизведение
 
 ```bash
 # Python-ядро и самопроверка
@@ -271,7 +288,7 @@ cargo build --release
 ./target/release/hnin-rs train-sine --max-k 8
 
 # Ноутбуки (используют hnin_rs)
-jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb
+jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb notebooks/task_mode3_iterate.ipynb
 ```
 
 Связанные документы: `README.md`, `TRAINING.md`, `docs/GA_NOTES.md`, `docs/TR_SBPTT.md`, `hnin-rs/README.md`.
