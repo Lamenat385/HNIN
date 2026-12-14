@@ -1,0 +1,15 @@
+[package]
+name = "hnin-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Optimized Rust port of HNIN with parallel memetic GA ensemble"
+license = "GPL-3.0-only"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
