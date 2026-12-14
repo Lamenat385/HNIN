@@ -33,9 +33,11 @@ __all__ = [
     "GaConfig",
     "build_library",
     "library_path",
+    "act8",
     "ref_tick",
 ]
 
+PI32 = ctypes.POINTER(ctypes.c_int32)
 PI8 = ctypes.POINTER(ctypes.c_int8)
 PU8 = ctypes.POINTER(ctypes.c_uint8)
 PF32 = ctypes.POINTER(ctypes.c_float)
@@ -168,6 +170,7 @@ def _configure(lib: ctypes.CDLL) -> None:
     proto("hnin_refine_pairs", c_i32, c_vp, PI8, PF32, c_size, c_size, c_size,
           c_f64, PF64, PSIZE)
     proto("hnin_ref_tick", c_i32, PI8, PI8, PU8, c_size, PI8)
+    proto("hnin_act8", c_i32, PI32, c_size, PI8)
     proto("hnin_ensemble_train", c_vp, c_vp, PI8, PF32, c_size, PI8, PF32, c_size,
           ctypes.POINTER(_CEnsembleConfig))
     proto("hnin_ensemble_free", None, c_vp)
@@ -658,6 +661,18 @@ class HypercubeNet:
         if not handle:
             raise RuntimeError(_last_error())
         return Ensemble(int(handle), self.q, self.n, self.d)
+
+
+def act8(s) -> np.ndarray:
+    """Точная int8-активация HNIN из Rust-ядра."""
+    arr = np.asarray(s)
+    shape = arr.shape
+    flat = np.ascontiguousarray(arr.ravel(), dtype=np.int32)
+    out = np.empty(flat.size, dtype=np.int8)
+    _check(_LIB.hnin_act8(
+        flat.ctypes.data_as(PI32), flat.size, _ptr_i8(out)
+    ))
+    return out.reshape(shape)
 
 
 def ref_tick(x, u, w, d: int) -> np.ndarray:

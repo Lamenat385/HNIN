@@ -3,7 +3,7 @@
 use crate::ensemble::{
     available_threads, predict_ensemble_top, select_ensemble, train_ensemble, MemberResult,
 };
-use crate::net::{ref_tick, HypercubeNet};
+use crate::net::{act8_i32, ref_tick, HypercubeNet};
 use crate::train::{metric_mae, metric_r2, metric_rmse, GaConfig};
 use std::cell::RefCell;
 use std::ffi::CString;
@@ -456,6 +456,25 @@ pub unsafe extern "C" fn hnin_ref_tick(
         Ok(()) => 0,
         Err(e) => { set_error(e); -1 }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hnin_act8(
+    input: *const i32, len: usize, out: *mut i8,
+) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if input.is_null() || out.is_null() {
+        set_error("null pointer");
+        return -1;
+    }
+    let inp = slice::from_raw_parts(input, len);
+    let dst = slice::from_raw_parts_mut(out, len);
+    for i in 0..len {
+        dst[i] = act8_i32(inp[i]);
+    }
+    0
 }
 
 #[repr(C)]
