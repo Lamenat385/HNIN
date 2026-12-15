@@ -20,6 +20,7 @@ HNIN — исследовательская реализация гиперку�
 | [`notebooks/task_mode3_iterate.ipynb`](notebooks/task_mode3_iterate.ipynb) | повторное применение модели очистки к её же выходу |
 | [`notebooks/task_mode3_markov.ipynb`](notebooks/task_mode3_markov.ipynb) | режим 3: марковская цепь порядка 5, предсказание символа и авторегрессия |
 | [`notebooks/task_mode3_markov_tuned.ipynb`](notebooks/task_mode3_markov_tuned.ipynb) | подобранные гиперпараметры марковской цепи: accuracy same-context 0.797 |
+| [`notebooks/task_mode3_markov_classical.ipynb`](notebooks/task_mode3_markov_classical.ipynb) | сравнение с классическими RNN, GRU и Gated DeltaNet на той же задаче |
 | `TRAINING.md` | подробное описание методов обучения и оптимизации |
 | `docs/TR_SBPTT.md` | предложение масштабируемого алгоритма обучения до `d=10` |
 | `docs/GA_NOTES.md` | анализ применимости генетических алгоритмов при `d=10` |
@@ -490,6 +491,17 @@ f(x)=\sin(x)+0.5\sin(2x)+0.25\sin(3x),\qquad x=\frac{v}{20}\in[-6.4,6.35],
 
 Ноутбук `notebooks/task_mode3_markov.ipynb` проверяет режим 3 на 3-символьной марковской цепи порядка 5 (`x_{t+1}=x_{t-4}`, символы — one-hot векторы длины 3 со значением `32`, `d=5`, `p=q=3`, `N=M=4`). Проведён перебор 40 seed'ов в нативном параллельном Rust-GA (`stream_ga_seeds`: wall `63.5 с`, сумма по seed'ам `1223.7 с`, ускорение `19.3x`). Средние по 40 seed'ам: one-step test accuracy `0.383 ± 0.041` (случайный уровень `1/3`), test RMSE `18.65 ± 3.70`; авторегрессия с точными символами-прототипами — `0.479 ± 0.131` при сравнении на том же 5-символьном контексте, что и у модели, и `0.371 ± 0.070` при сравнении с исходной траекторией (free-running). Лучший по validation seed `8` даёт test accuracy `0.385`, rollout `0.438`/`0.391`, test RMSE `17.04`. Ранее одиночный `seed=0` (`0.469` / `0.547`) оказался удачным выбросом; средние результаты близки к случайным, обучение нестабильно.
 
+Ноутбук `notebooks/task_mode3_markov_classical.ipynb` сравнивает HNIN с классическими моделями на тех же данных и метриках (10 seed'ов, NumPy + Adam, best-by-validation):
+
+| Модель | Параметры | Test same-context mean±std | Best-by-val test same | Test free (best) | Test one-step acc (best) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RNN `H=24` | 747 | `0.986 ± 0.008` | `0.984` | `0.984` | `0.750` |
+| GRU `H=24` | 2115 | `0.780 ± 0.079` | `0.672` | `0.703` | `0.688` |
+| Gated DeltaNet `d_k=d_v=16`, short conv 5 | 851 | `0.998 ± 0.005` | `1.000` | `1.000` | `0.750` |
+| HNIN tuned (E19, 40 seeds) | 640 бит | `0.598 ± 0.077` | `0.797` | `0.734` | `0.615` |
+
+Классические RNN и Gated DeltaNet практически идеально решают эту цепь и значительно превосходят HNIN; GRU нестабилен и в среднем лучше HNIN, но уступает лучшему seed'у HNIN по best-by-validation. Gated DeltaNet без short conv не обучалась (test same ~0.55), с окном 4 — `0.875`, с окном 5 — `1.0`.
+
 Ноутбук `notebooks/task_mode3_markov_tuned.ipynb` содержит подобранную без изменения алгоритма конфигурацию: `N=M=2`, `enc=48`, 48 обучающих последовательностей, `pop=128`, 40 seed'ов, выбор лучшего seed'а по validation same-context accuracy. Итог: средняя test same-context `0.598 ± 0.077`, лучший по validation seed `8` — **test same-context `0.797`** (цель ≥`0.75` достигнута), test free-running `0.734`, test one-step accuracy `0.615`, test RMSE `21.98`; по шагам same-context `[0.875, 0.75, 0.625, 0.75, 0.5, 1.0, 1.0, 0.875]`. Дополнительно проверены маска потерь (не улучшила) и ансамбль seed'ов (лучший top-5 vote: val/test same `0.734/0.750`; одиночный seed `8` остаётся лучше по test). Полная таблица подбора — в `docs/RESEARCH_LOG.md`, E19.
 
 ## Rust-реализация и ансамбль
@@ -570,7 +582,7 @@ python -m py_compile hnin.py
 ## Текущие ограничения
 
 - Полная сетка `d=3,4,5,6` и разные `T` из плана экспериментов не реализованы; исследованы одна конфигурация задачи 1 и один дополнительный эксперимент по составной синусоиде.
-- Эксперимент по очистке зашумлённой синусоиды в режиме 3 выполнен частично (`notebooks/task_mode3_denoise.ipynb`, повторное применение — `notebooks/task_mode3_iterate.ipynb`); добавлены эксперименты с марковской цепью порядка 5, авторегрессией и подбором гиперпараметров (`notebooks/task_mode3_markov.ipynb`, `notebooks/task_mode3_markov_tuned.ipynb`); эксперимент по вычислению производной отсутствует.
+- Эксперимент по очистке зашумлённой синусоиды в режиме 3 выполнен частично (`notebooks/task_mode3_denoise.ipynb`, повторное применение — `notebooks/task_mode3_iterate.ipynb`); добавлены эксперименты с марковской цепью порядка 5, авторегрессией, подбором гиперпараметров и сравнением с классическими RNN/GRU/Gated DeltaNet (`notebooks/task_mode3_markov.ipynb`, `notebooks/task_mode3_markov_tuned.ipynb`, `notebooks/task_mode3_markov_classical.ipynb`); эксперимент по вычислению производной отсутствует.
 - Для режима 3 проверены одна частота/фаза, один seed и небольшие последовательности; качество очистки ограничено.
 - Нет формата сериализации модели, загрузки чекпойнтов и обученных весов для задач 2 и 3.
 - Нет CUDA/специализированного int8-ядра: вычисления выполняются NumPy на CPU.

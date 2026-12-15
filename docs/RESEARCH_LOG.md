@@ -27,6 +27,7 @@
 | [`task_mode3_iterate.ipynb`](../notebooks/task_mode3_iterate.ipynb) | E16 | повторное применение модели E15 к её же выходу |
 | [`task_mode3_markov.ipynb`](../notebooks/task_mode3_markov.ipynb) | E17, E18 | режим 3: марковская цепь порядка 5, авторегрессия, перебор 40 seed'ов |
 | [`task_mode3_markov_tuned.ipynb`](../notebooks/task_mode3_markov_tuned.ipynb) | E19 | подобранные гиперпараметры марковской цепи, accuracy same5 0.797 |
+| [`task_mode3_markov_classical.ipynb`](../notebooks/task_mode3_markov_classical.ipynb) | E20 | RNN, GRU и Gated DeltaNet на той же марковской задаче |
 
 ## 2. Сводка ключевых результатов
 
@@ -52,6 +53,7 @@
 | E17 | Режим 3: 3-символьная цепь порядка 5, одиночный seed (история) | `d=5`, `p=q=3`, `N=M=4`, one-hot×32, `seed=0`; test acc 0.469, rollout 0.547 | — | RMSE 16.39 (one-step) | — | — | история репозитория (до 40-seed sweep) |
 | E18 | Режим 3: цепь порядка 5, перебор 40 seed'ов в Rust | `stream_ga_seeds`, 22 потока; test acc 0.383±0.041; rollout same-context 0.479±0.131 / free-running 0.371±0.070; best val seed 8: test 0.385, rollout 0.438/0.391 | — | RMSE 17.04 (best val) | — | — | [task_mode3_markov.ipynb](../notebooks/task_mode3_markov.ipynb) |
 | E19 | Режим 3: подбор гиперпараметров цепи порядка 5 | `N=M=2`, `enc=48`, `ntr=48`, `pop=128`, 40 seed'ов; best-by-val seed 8: val/test same 0.703/0.797, test free 0.734, test acc 0.615 | — | RMSE 21.98 (best val) | — | — | [task_mode3_markov_tuned.ipynb](../notebooks/task_mode3_markov_tuned.ipynb) |
+| E20 | Режим 3: классические RNN, GRU, Gated DeltaNet | те же данные (48/8/8, L=12), 10 seed'ов, Adam; RNN testSame 0.986±0.008 (best 0.984), GRU 0.780±0.079 (best 0.672), Gated DeltaNet (short conv 5) 0.998±0.005 (best 1.000) | — | — | — | — | [task_mode3_markov_classical.ipynb](../notebooks/task_mode3_markov_classical.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -383,14 +385,36 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 **Вывод.** Без изменения алгоритма обучения подбор параметров (`N=M=2`, `enc=48`, 48 train-последовательностей, `pop=128`) и выбор seed'а по validation same-context позволили поднять test same-context accuracy с `0.438` (E18, лучший по validation) до **`0.797`**, превысив цель `0.75`. Средние значения по 40 seed'ам также выросли (`0.479 → 0.598`), но разброс остаётся большим; контекстная метрика и free-running заметно расходятся.
 
-## 16. Инфраструктурные проверки и ограничения сессии
+## 16. E20: классические RNN, GRU и Gated DeltaNet на марковской задаче
+
+**Постановка.** `task_mode3_markov_classical.ipynb`: та же цепь порядка 5 (`x_{t+1}=x_{t-4}`), те же 48 train / 8 val / 8 test последовательностей длины `L=12` (`seed=100..147`, `200..207`, `300..307`), one-hot вход длины 3 (`0/1`, эквивалент прототипов HNIN /48). Обучение — Adam (`lr=0.01`, полный батч, кросс-энтропия по всем переходам: 1500 эпох для RNN/Gated DeltaNet, 3000 для GRU); checkpoint по минимальному validation CE каждые 50 эпох, затем 10 seed'ов (`0..9`), лучший seed по validation same-context accuracy, тест не используется для выбора. Авторегрессия — предсказанный argmax-символ подаётся как точный one-hot.
+
+**Реализация и проверка.** RNN/GRU/Gated DeltaNet написаны на NumPy с ручным BPTT; градиенты проверены конечными разностями (max relative error `2.9e-10` для RNN, `1.4e-06` для GRU, `2.3e-08` для Gated DeltaNet). Gated DeltaNet: матричное состояние `S∈R^{16×16}`, L2-нормированные `q,k`, гейты `α,β=sigmoid(...)`, правило `S_t=αS_{t-1}+βk(v-αS_{t-1}^T k)^T`, выход `o=S_t^T q`, короткая причинная свёртка окна 5 перед проекциями (стандартный short-conv компонент; вход 15).
+
+**Предварительные запуски классических моделей.**
+- RNN `H=24`: сходится быстро, seed 0 даёт valSame `1.0`, testSame `0.984`.
+- GRU: `H=12` даёт testSame до `0.73`, `H=16` — `0.672–0.75`, `H=24` — среднее `0.780 ± 0.079` (лучший по val `0.672`), `H=32` отдельные seed'ы `0.734/0.781`; выбран `H=24`, 3000 эпох.
+- Gated DeltaNet без short conv (`window=1`) не обучалась на задаче (valCE ≈ `0.93`, testSame `0.547–0.609`) при разных `lr` (`0.01..0.1`), `alpha_bias` (`0..10`), без L2-нормировки и при `d_k=d_v=16..32`; при `window=4` появляется testSame `0.875–0.922`, при `window=5` — `1.0`. Итоговый вариант — `d_k=d_v=16`, `window=5`, 1500 эпох.
+
+**Итоговое сравнение (10 seed'ов, 48/8/8, L=12):**
+
+| Модель | Параметры | Test same-context mean±std | Best-by-val test same | Test free (best) | Test one-step acc (best) | Время 10 seed'ов |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RNN `H=24` | 747 | `0.986 ± 0.008` | `0.984` | `0.984` | `0.750` | 13.6 с |
+| GRU `H=24` | 2115 | `0.780 ± 0.079` | `0.672` | `0.703` | `0.688` | 70.2 с |
+| Gated DeltaNet `d_k=d_v=16`, conv5 | 851 | `0.998 ± 0.005` | `1.000` | `1.000` | `0.750` | 79.3 с |
+| HNIN tuned (E19, 40 seeds, 4 бита) | 640 бит | `0.598 ± 0.077` | `0.797` | `0.734` | `0.615` | 97.4 с (40 seed'ов) |
+
+**Вывод.** На этой марковской задаче классические RNN и Gated DeltaNet практически решают её идеально (`testSame 0.986` и `0.998`, best-by-val `0.984` и `1.000`), заметно превосходя HNIN tuned (`0.598 ± 0.077`, best `0.797`). GRU в среднем лучше HNIN (`0.780`), но нестабилен и уступает лучшему HNIN seed'у по best-by-val (`0.672` против `0.797`). При этом классические модели используют непрерывные веса и Adam, а HNIN — дискретные 4-битные веса и GA; сравнение не полностью параметр-в-параметр (RNN 747, GRU 2115, DeltaNet 851 параметр; HNIN 640 бит; у HNIN 40 seed'ов, у классических 10). Gated DeltaNet без short conv не обучалась, с окном 5 — выходит на `1.0`, что показывает важность локального свёрточного компонента на цепи порядка 5.
+
+## 17. Инфраструктурные проверки и ограничения сессии
 
 - Встроенная самопроверка Python (`python hnin.py selftest`) и Rust (`hnin-rs selftest`) проходят; проверены точная арифметика, совпадение такта с эталоном, режимы, BPTT, градиент, `place`, `memetic_ga`.
 - Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `stream_ga_seeds` (40 seed'ов в параллельном Rust, включая взвешенную ошибку), `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
 - Удалены устаревшие методы Python-ядра `refine_channels`, `polish`, `basin_hop`, `qround`, `_loss_mode1`; документация консолидирована в `README.md` и `TRAINING.md`.
 - Ограничения результатов: малые выборки (51 val / 51 test в задачах синусоиды), высокая дисперсия GA по seed, отсутствие полноценного обучения на `d=10`, HNIN уступает классическому MLP на гладкой одномерной регрессии; результаты не следует обобщать за пределы указанных конфигураций.
 
-## 17. Воспроизведение
+## 18. Воспроизведение
 
 ```bash
 # Python-ядро и самопроверка
@@ -403,7 +427,7 @@ cargo build --release
 ./target/release/hnin-rs train-sine --max-k 8
 
 # Ноутбуки (используют hnin_rs)
-jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb notebooks/task_mode3_iterate.ipynb notebooks/task_mode3_markov.ipynb notebooks/task_mode3_markov_tuned.ipynb
+jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb notebooks/task_mode3_iterate.ipynb notebooks/task_mode3_markov.ipynb notebooks/task_mode3_markov_tuned.ipynb notebooks/task_mode3_markov_classical.ipynb
 ```
 
 Связанные документы: `README.md`, `TRAINING.md`, `docs/GA_NOTES.md`, `docs/TR_SBPTT.md`, `hnin-rs/README.md`.
