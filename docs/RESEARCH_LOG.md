@@ -25,6 +25,7 @@
 | [`task_mode2_order_d.ipynb`](../notebooks/task_mode2_order_d.ipynb) | E13, E14 | режим 2 с `N`/`M` порядка `d` и положительным сдвигом |
 | [`task_mode3_denoise.ipynb`](../notebooks/task_mode3_denoise.ipynb) | E15 | режим 3: очистка зашумлённой синусоиды |
 | [`task_mode3_iterate.ipynb`](../notebooks/task_mode3_iterate.ipynb) | E16 | повторное применение модели E15 к её же выходу |
+| [`task_mode3_markov.ipynb`](../notebooks/task_mode3_markov.ipynb) | E17 | режим 3: марковская цепь порядка 5 с авторегрессией |
 
 ## 2. Сводка ключевых результатов
 
@@ -47,6 +48,7 @@
 | E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 | E15 | Режим 3: очистка шумной синусоиды | `d=4`, `N=M=4`, `σ=30`, GA+STE; шумовой baseline test RMSE 28.88 | 22.23 | 21.80 | 17.05 | 0.8518 | [task_mode3_denoise.ipynb](../notebooks/task_mode3_denoise.ipynb) |
 | E16 | Режим 3: применение модели E15 к своему выходу | 1 проход лучший; 2-й: reset RMSE 46.02 / continuous 25.22 | — | 21.80 (1-й) | 17.05 | 0.8518 | [task_mode3_iterate.ipynb](../notebooks/task_mode3_iterate.ipynb) |
+| E17 | Режим 3: 3-символьная цепь порядка 5, авторегрессия | `d=5`, `p=q=3`, `N=M=4`, one-hot×32; one-step acc test 0.469, rollout 0.547 | — | RMSE 16.39 (one-step) | — | — | [task_mode3_markov.ipynb](../notebooks/task_mode3_markov.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -268,14 +270,24 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 **Вывод.** Повторное применение не улучшает очистку: лучший результат — один проход `21.80` (шумовой вход `28.88`). При сбросе второй проход сразу хуже шумового входа (`46.02`); при непрерывном потоке деградация медленнее, но третий проход (`32.11`) уже хуже шумового входа. Модель не идемпотентна и обучена только на зашумлённом входе; её собственный выход имеет другое распределение. Для итеративного применения нужно обучать с шумом/искажением на выходе или вводить ограничение идемпотентности.
 
-## 13. Инфраструктурные проверки и ограничения сессии
+## 13. E17: режим 3, 3-символьная марковская цепь порядка 5 с авторегрессией
+
+**Постановка.** `task_mode3_markov.ipynb`: алфавит `{0,1,2}`, цепь порядка 5 с детерминированным переходом `x_{t+1}=x_{t-4}` (период 5); символы кодируются целочисленными one-hot векторами длины 3 со значением `32`. Сеть `d=5`, `p=q=3`, `N=M=4`, явное размещение `inputs=[0,1,2]`, `outputs=[29,30,31]`. Данные: 24 train / 8 val / 8 test последовательностей длины `L=12` переходов; обучение — меметический GA (`pop=64`, `generations=400`, `seed=0`) с `eval_stream_codes` и `bptt_stream`.
+
+**One-step prediction:** accuracy train `0.427`, val `0.427`, test `0.469` (случайный уровень `1/3`); RMSE train `17.29`, val `16.88`, test `16.39`.
+
+**Авторегрессия:** модель получает 5 символов контекста, затем её сырые `int8`-выходы длины 3 добавляются к входному потоку (без декодирования в обратной связи; декодирование только для метрики). Точность по 8 шагам на тесте `0.547`; по шагам `[0.875, 0.375, 0.625, 0.5, 0.25, 0.75, 0.375, 0.625]`. Качество нестабильно; пример: контекст `[0,1,0,0,1]` имеет истинное продолжение `[0,1,0,0,1,0,1,0]`, модель выдала `[0,0,0,0,0,0,0,0]`.
+
+**Вывод.** HNIN в режиме 3 с авторегрессией частично улавливает зависимость порядка 5 (точность выше случайной), но не реализует цепь точно; обратная связь по сырым выходам накапливает ошибку. Ограничения: один seed, детерминированная цепь периода 5, малые выборки; стохастическая цепь порядка 5 не проверялась.
+
+## 14. Инфраструктурные проверки и ограничения сессии
 
 - Встроенная самопроверка Python (`python hnin.py selftest`) и Rust (`hnin-rs selftest`) проходят; проверены точная арифметика, совпадение такта с эталоном, режимы, BPTT, градиент, `place`, `memetic_ga`.
 - Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
 - Удалены устаревшие методы Python-ядра `refine_channels`, `polish`, `basin_hop`, `qround`, `_loss_mode1`; документация консолидирована в `README.md` и `TRAINING.md`.
 - Ограничения результатов: малые выборки (51 val / 51 test в задачах синусоиды), высокая дисперсия GA по seed, отсутствие полноценного обучения на `d=10`, HNIN уступает классическому MLP на гладкой одномерной регрессии; результаты не следует обобщать за пределы указанных конфигураций.
 
-## 14. Воспроизведение
+## 15. Воспроизведение
 
 ```bash
 # Python-ядро и самопроверка
@@ -288,7 +300,7 @@ cargo build --release
 ./target/release/hnin-rs train-sine --max-k 8
 
 # Ноутбуки (используют hnin_rs)
-jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb notebooks/task_mode3_iterate.ipynb
+jupyter execute --inplace notebooks/task1_wide.ipynb notebooks/task_sine.ipynb notebooks/task_sine_ga.ipynb notebooks/task_sine_mlp.ipynb notebooks/task_mode2.ipynb notebooks/task_mode2_shifted.ipynb notebooks/task_mode2_order_d.ipynb notebooks/task_mode3_denoise.ipynb notebooks/task_mode3_iterate.ipynb notebooks/task_mode3_markov.ipynb
 ```
 
 Связанные документы: `README.md`, `TRAINING.md`, `docs/GA_NOTES.md`, `docs/TR_SBPTT.md`, `hnin-rs/README.md`.
