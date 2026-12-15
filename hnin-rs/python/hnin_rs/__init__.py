@@ -205,7 +205,7 @@ def _configure(lib: ctypes.CDLL) -> None:
     proto("hnin_ensemble_predict_top", c_i32, c_vp, c_size, PI8, c_size, PI8)
     proto("hnin_ensemble_best_codes", c_i32, c_vp, PU8)
     proto("hnin_stream_ga_seeds", c_i32, c_vp, PI8, c_size, c_size, PF32,
-          PI8, c_size, PF32, ctypes.POINTER(_CStreamGaConfig),
+          PI8, c_size, PF32, PF32, ctypes.POINTER(_CStreamGaConfig),
           PF64, PU8, PF64)
 
 
@@ -631,11 +631,12 @@ class HypercubeNet:
         self, vs, ys, val_vs, val_ys, *, pop=64, generations=400,
         elite=4, mutation_max=4, local_top=1, local_steps=2,
         immigrants=4, seed_offset=0, seed_count=40, threads=0,
-        act_floor=8.0,
+        act_floor=8.0, weights=None,
     ):
         """Параллельный в Rust перебор seed'ов GA для режима 3 (stream).
 
         vs: (S, L, p) int8, ys: (S, L, q) float; val_vs/val_ys аналогично.
+        weights: необязательные веса выходов формы (L, q) (маска по позициям).
         Возвращает список StreamSeedResult(seed, score, codes, elapsed_s).
         """
         ptr = self._ensure()
@@ -663,6 +664,13 @@ class HypercubeNet:
         if vya.size != SV * L * self.q:
             raise ValueError(f"val_ys должен иметь размер SV*L*{self.q}")
         vy_a = np.ascontiguousarray(np.asarray(val_ys, dtype=np.float32).reshape(SV, L, self.q))
+        if weights is None:
+            w_ptr = None
+        else:
+            wa = np.ascontiguousarray(
+                np.asarray(weights, dtype=np.float32).reshape(L, self.q)
+            )
+            w_ptr = wa.ctypes.data_as(PF32)
         cfg = _CStreamGaConfig(
             int(pop), int(generations), int(elite), int(mutation_max),
             int(local_top), int(local_steps), int(immigrants),
@@ -677,6 +685,7 @@ class HypercubeNet:
             _ptr_f32(np.ascontiguousarray(y_a.reshape(-1), dtype=np.float32)),
             _ptr_i8(np.ascontiguousarray(vva.reshape(-1), dtype=np.int8)), SV,
             _ptr_f32(np.ascontiguousarray(vy_a.reshape(-1), dtype=np.float32)),
+            w_ptr,
             ctypes.byref(cfg),
             scores.ctypes.data_as(PF64), _ptr_u8(codes), elapsed.ctypes.data_as(PF64),
         ))

@@ -367,6 +367,7 @@ impl HypercubeNet {
     /// Батчевый STE-BPTT режима 3 по кодам (n,d): один поток vs (K*p), цели ys (K*q).
     pub fn bptt_stream_batch(
         &self, codes: &[u8], vs: &[i8], ys: &[f32], act_floor: f32,
+        weights: Option<&[f32]>,
     ) -> Result<(f64, Vec<f32>), String> {
         let ch_count = self.n * self.d;
         if codes.len() != ch_count {
@@ -379,6 +380,11 @@ impl HypercubeNet {
         let q = self.q;
         if k_count == 0 || ys.len() != k_count * q {
             return Err("неверные длины vs/ys".into());
+        }
+        if let Some(w) = weights {
+            if w.len() != k_count * q {
+                return Err("неверная длина weights".into());
+            }
         }
         let n = self.n;
         let d = self.d;
@@ -393,7 +399,10 @@ impl HypercubeNet {
         let mut xt = vec![0i8; n];
         let mut s_acc = vec![0i32; n];
         let mut next = vec![0i8; n];
-        let denom = (k_count * q) as f64;
+        let denom = match weights {
+            Some(w) => w.iter().map(|&v| v as f64).sum::<f64>().max(1e-12),
+            None => (k_count * q) as f64,
+        };
         let mut loss = 0.0f64;
         for t in 0..=t_len {
             if t >= self.delay && (t - self.delay) % self.period == 0 {
@@ -402,9 +411,13 @@ impl HypercubeNet {
                     for oj in 0..q {
                         let o = self.outputs[oj];
                         let y_idx = k_out * q + oj;
+                        let wi = weights.map(|w| w[y_idx]).unwrap_or(1.0);
+                        if wi == 0.0 {
+                            continue;
+                        }
                         let diff = x[o] as f32 - ys[y_idx];
-                        loss += (diff as f64) * (diff as f64);
-                        gx[t * n + o] += 2.0 * diff / denom as f32;
+                        loss += wi as f64 * (diff as f64) * (diff as f64);
+                        gx[t * n + o] += 2.0 * wi * diff / denom as f32;
                     }
                 }
             }
@@ -1313,6 +1326,7 @@ impl HypercubeNet {
     pub fn stream_losses_batch(
         &self, codes_batch: &[u8], b_count: usize,
         vs_all: &[i8], ys_all: &[f32], seq_count: usize, seq_len: usize,
+        weights: Option<&[f32]>,
     ) -> Result<Vec<f64>, String> {
         let code_len = self.n * self.d;
         if codes_batch.len() != b_count * code_len {
@@ -1329,6 +1343,16 @@ impl HypercubeNet {
         if ys_all.len() != seq_count * seq_len * q {
             return Err("неверная длина ys_all".into());
         }
+        let out_stride = seq_len * q;
+        if let Some(w) = weights {
+            if w.len() != out_stride {
+                return Err("неверная длина weights".into());
+            }
+        }
+        let denom = match weights {
+            Some(w) => w.iter().map(|&v| v as f64).sum::<f64>().max(1e-12),
+            None => out_stride as f64,
+        };
         let mut total = vec![0.0f64; b_count];
         let vs_stride = seq_len * p;
         let ys_stride = seq_len * q;
@@ -1336,14 +1360,16 @@ impl HypercubeNet {
             let vs_s = &vs_all[s * vs_stride..(s + 1) * vs_stride];
             let ys_s = &ys_all[s * ys_stride..(s + 1) * ys_stride];
             let out = self.eval_stream_codes_batch(codes_batch, b_count, vs_s)?;
-            let out_stride = seq_len * q;
-            let denom = out_stride as f64;
             for b in 0..b_count {
                 let base = b * out_stride;
                 let mut sum = 0.0f64;
                 for idx in 0..out_stride {
+                    let wi = weights.map(|w| w[idx]).unwrap_or(1.0);
+                    if wi == 0.0 {
+                        continue;
+                    }
                     let diff = out[base + idx] as f64 - ys_s[idx] as f64;
-                    sum += diff * diff;
+                    sum += wi as f64 * diff * diff;
                 }
                 total[b] += sum / denom;
             }
@@ -1358,14 +1384,14 @@ impl HypercubeNet {
     fn refine_stream(
         &self, codes_in: &[u8], vs_all: &[i8], ys_all: &[f32],
         seq_count: usize, seq_len: usize, steps: usize, rng: &mut Rng,
-        cfg: &StreamGaConfig,
+        cfg: &StreamGaConfig, weights: Option<&[f32]>,
     ) -> Result<(Vec<u8>, f64), String> {
         let n = self.n;
         let d = self.d;
         let ch_count = n * d;
         let mut codes = codes_in.to_vec();
         let mut base = self.stream_losses_batch(
-            &codes, 1, vs_all, ys_all, seq_count, seq_len,
+            &codes, 1, vs_all, ys_all, seq_count, seq_len, weights,
         )?[0];
         let vs_stride = seq_len * self.p;
         let ys_stride = seq_len * self.q;
@@ -1375,7 +1401,7 @@ impl HypercubeNet {
                 let vs_s = &vs_all[s * vs_stride..(s + 1) * vs_stride];
                 let ys_s = &ys_all[s * ys_stride..(s + 1) * ys_stride];
                 let (_, g) = self.bptt_stream_batch(
-                    &codes, vs_s, ys_s, cfg.act_floor,
+                    &codes, vs_s, ys_s, cfg.act_floor, weights,
                 )?;
                 for i in 0..grad_tot.len() {
                     grad_tot[i] += g[i] as f64;
@@ -1455,7 +1481,7 @@ impl HypercubeNet {
             }
             let flat: Vec<u8> = cands.concat();
             let losses = self.stream_losses_batch(
-                &flat, cands.len(), vs_all, ys_all, seq_count, seq_len,
+                &flat, cands.len(), vs_all, ys_all, seq_count, seq_len, weights,
             )?;
             let mut j = 0usize;
             for i in 1..losses.len() {
@@ -1477,7 +1503,7 @@ impl HypercubeNet {
         &self, vs_all: &[i8], ys_all: &[f32],
         val_vs: &[i8], val_ys: &[f32],
         seq_count: usize, val_seq_count: usize, seq_len: usize,
-        cfg: &StreamGaConfig,
+        cfg: &StreamGaConfig, weights: Option<&[f32]>,
     ) -> Result<(f64, Vec<u8>), String> {
         if cfg.pop < 2 {
             return Err("нужно pop >= 2".into());
@@ -1500,11 +1526,11 @@ impl HypercubeNet {
         };
         let mut tr_loss = {
             let flat = flatten(&codes);
-            self.stream_losses_batch(&flat, cfg.pop, vs_all, ys_all, seq_count, seq_len)?
+            self.stream_losses_batch(&flat, cfg.pop, vs_all, ys_all, seq_count, seq_len, weights)?
         };
         let mut va_loss = {
             let flat = flatten(&codes);
-            self.stream_losses_batch(&flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len)?
+            self.stream_losses_batch(&flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len, weights)?
         };
         let mut best_val = f64::INFINITY;
         let mut best_codes = codes[0].clone();
@@ -1530,10 +1556,10 @@ impl HypercubeNet {
                 let idx = order[j];
                 let (rc, _) = self.refine_stream(
                     &codes[idx], vs_all, ys_all, seq_count, seq_len,
-                    cfg.local_steps, &mut rng, cfg,
+                    cfg.local_steps, &mut rng, cfg, weights,
                 )?;
                 let rvl = self.stream_losses_batch(
-                    &rc, 1, val_vs, val_ys, val_seq_count, seq_len,
+                    &rc, 1, val_vs, val_ys, val_seq_count, seq_len, weights,
                 )?[0];
                 if rvl < best_val - 1e-12 {
                     best_val = rvl;
@@ -1548,7 +1574,7 @@ impl HypercubeNet {
             for s in 0..seq_count {
                 let vs_s = &vs_all[s * seq_stride_p..(s + 1) * seq_stride_p];
                 let ys_s = &ys_all[s * seq_stride_q..(s + 1) * seq_stride_q];
-                match self.bptt_stream_batch(best_train, vs_s, ys_s, cfg.act_floor) {
+                match self.bptt_stream_batch(best_train, vs_s, ys_s, cfg.act_floor, weights) {
                     Ok((_, g)) => {
                         for i in 0..grad_tot.len() {
                             grad_tot[i] += g[i] as f64;
@@ -1651,10 +1677,10 @@ impl HypercubeNet {
             codes = next_codes;
             let flat = flatten(&codes);
             tr_loss = self.stream_losses_batch(
-                &flat, cfg.pop, vs_all, ys_all, seq_count, seq_len,
+                &flat, cfg.pop, vs_all, ys_all, seq_count, seq_len, weights,
             )?;
             va_loss = self.stream_losses_batch(
-                &flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len,
+                &flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len, weights,
             )?;
         }
         let mut vi = 0usize;
@@ -1675,7 +1701,7 @@ impl HypercubeNet {
         val_vs: &[i8], val_ys: &[f32],
         seq_count: usize, val_seq_count: usize, seq_len: usize,
         cfg: &StreamGaConfig, seed_offset: u64, seed_count: usize,
-        threads: usize,
+        threads: usize, weights: Option<&[f32]>,
     ) -> Result<Vec<StreamSeedResult>, String> {
         if seed_count == 0 {
             return Err("seed_count должен быть >= 1".into());
@@ -1702,7 +1728,7 @@ impl HypercubeNet {
                     let t0 = std::time::Instant::now();
                     let res = self.stream_ga_seed(
                         vs_all, ys_all, val_vs, val_ys,
-                        seq_count, val_seq_count, seq_len, &c,
+                        seq_count, val_seq_count, seq_len, &c, weights,
                     ).map(|(score, codes)| StreamSeedResult {
                         seed,
                         score,

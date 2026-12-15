@@ -368,7 +368,7 @@ pub unsafe extern "C" fn hnin_bptt_stream(
     let res = inp_u8(codes, net.n * net.d).and_then(|c| {
         inp(vs, k_count * net.p).and_then(|v| {
             inp_f32(ys, k_count * net.q).and_then(|y| {
-                net.bptt_stream_batch(c, v, y, act_floor)
+                net.bptt_stream_batch(c, v, y, act_floor, None)
             })
         })
     });
@@ -755,6 +755,7 @@ pub unsafe extern "C" fn hnin_stream_ga_seeds(
     ys: *const f32,
     val_vs: *const i8, val_seq_count: usize,
     val_ys: *const f32,
+    weights: *const f32,
     cfg: *const CStreamGaConfig,
     scores_out: *mut f64,
     codes_out: *mut u8,
@@ -771,6 +772,11 @@ pub unsafe extern "C" fn hnin_stream_ga_seeds(
         let ys_s = inp_f32(ys, seq_count * seq_len * net.q)?;
         let vv_s = inp(val_vs, val_seq_count * seq_len * net.p)?;
         let vy_s = inp_f32(val_ys, val_seq_count * seq_len * net.q)?;
+        let w_s = if weights.is_null() {
+            None
+        } else {
+            Some(inp_f32(weights, seq_len * net.q)?)
+        };
         let sc = StreamGaConfig {
             pop: c.pop,
             generations: c.generations,
@@ -786,7 +792,7 @@ pub unsafe extern "C" fn hnin_stream_ga_seeds(
         let res = net.stream_ga_seeds(
             vs_s, ys_s, vv_s, vy_s,
             seq_count, val_seq_count, seq_len, &sc,
-            c.seed_offset, c.seed_count, c.threads,
+            c.seed_offset, c.seed_count, c.threads, w_s,
         )?;
         let code_len = net.n * net.d;
         let scores = out_mut(scores_out, res.len())?;
