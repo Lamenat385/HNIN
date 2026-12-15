@@ -1269,6 +1269,466 @@ impl HypercubeNet {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct StreamGaConfig {
+    pub pop: usize,
+    pub generations: usize,
+    pub elite: usize,
+    pub mutation_max: usize,
+    pub local_top: usize,
+    pub local_steps: usize,
+    pub immigrants: usize,
+    pub seed: u64,
+    pub act_floor: f32,
+    pub budgets: Vec<usize>,
+}
+
+impl Default for StreamGaConfig {
+    fn default() -> Self {
+        Self {
+            pop: 64,
+            generations: 400,
+            elite: 4,
+            mutation_max: 4,
+            local_top: 1,
+            local_steps: 2,
+            immigrants: 4,
+            seed: 0,
+            act_floor: 8.0,
+            budgets: vec![1, 2, 4, 8, 16, 32, 64],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamSeedResult {
+    pub seed: u64,
+    pub score: f64,
+    pub codes: Vec<u8>,
+    pub elapsed_s: f64,
+}
+
+impl HypercubeNet {
+    /// MSE/q по батчу кодов на нескольких потоковых последовательностях.
+    pub fn stream_losses_batch(
+        &self, codes_batch: &[u8], b_count: usize,
+        vs_all: &[i8], ys_all: &[f32], seq_count: usize, seq_len: usize,
+    ) -> Result<Vec<f64>, String> {
+        let code_len = self.n * self.d;
+        if codes_batch.len() != b_count * code_len {
+            return Err("неверная длина codes_batch".into());
+        }
+        if seq_count == 0 || seq_len == 0 {
+            return Err("нужны непустые последовательности".into());
+        }
+        let p = self.p;
+        let q = self.q;
+        if vs_all.len() != seq_count * seq_len * p {
+            return Err("неверная длина vs_all".into());
+        }
+        if ys_all.len() != seq_count * seq_len * q {
+            return Err("неверная длина ys_all".into());
+        }
+        let mut total = vec![0.0f64; b_count];
+        let vs_stride = seq_len * p;
+        let ys_stride = seq_len * q;
+        for s in 0..seq_count {
+            let vs_s = &vs_all[s * vs_stride..(s + 1) * vs_stride];
+            let ys_s = &ys_all[s * ys_stride..(s + 1) * ys_stride];
+            let out = self.eval_stream_codes_batch(codes_batch, b_count, vs_s)?;
+            let out_stride = seq_len * q;
+            let denom = out_stride as f64;
+            for b in 0..b_count {
+                let base = b * out_stride;
+                let mut sum = 0.0f64;
+                for idx in 0..out_stride {
+                    let diff = out[base + idx] as f64 - ys_s[idx] as f64;
+                    sum += diff * diff;
+                }
+                total[b] += sum / denom;
+            }
+        }
+        let inv = 1.0 / seq_count as f64;
+        for v in total.iter_mut() {
+            *v *= inv;
+        }
+        Ok(total)
+    }
+
+    fn refine_stream(
+        &self, codes_in: &[u8], vs_all: &[i8], ys_all: &[f32],
+        seq_count: usize, seq_len: usize, steps: usize, rng: &mut Rng,
+        cfg: &StreamGaConfig,
+    ) -> Result<(Vec<u8>, f64), String> {
+        let n = self.n;
+        let d = self.d;
+        let ch_count = n * d;
+        let mut codes = codes_in.to_vec();
+        let mut base = self.stream_losses_batch(
+            &codes, 1, vs_all, ys_all, seq_count, seq_len,
+        )?[0];
+        let vs_stride = seq_len * self.p;
+        let ys_stride = seq_len * self.q;
+        for _ in 0..steps {
+            let mut grad_tot = vec![0.0f64; ch_count * 4];
+            for s in 0..seq_count {
+                let vs_s = &vs_all[s * vs_stride..(s + 1) * vs_stride];
+                let ys_s = &ys_all[s * ys_stride..(s + 1) * ys_stride];
+                let (_, g) = self.bptt_stream_batch(
+                    &codes, vs_s, ys_s, cfg.act_floor,
+                )?;
+                for i in 0..grad_tot.len() {
+                    grad_tot[i] += g[i] as f64;
+                }
+            }
+            let inv = 1.0 / seq_count as f64;
+            let bits = HypercubeNet::code_bits_static(&codes);
+            let mut score = vec![0.0f64; ch_count * 4];
+            for idx in 0..ch_count * 4 {
+                score[idx] = grad_tot[idx] * inv * (2.0 * bits[idx] as f64 - 1.0);
+            }
+            let mut order: Vec<usize> = (0..score.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                score[b].partial_cmp(&score[a]).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let pos: Vec<usize> = order.into_iter().filter(|&i| score[i] > 0.0).collect();
+            let mut cands: Vec<Vec<u8>> = Vec::new();
+            if !pos.is_empty() {
+                let mut seen: Vec<usize> = Vec::new();
+                for &b in &cfg.budgets {
+                    let q = b.min(pos.len());
+                    if q == 0 || seen.contains(&q) {
+                        continue;
+                    }
+                    seen.push(q);
+                    let mut cc = codes.clone();
+                    for &t in &pos[..q] {
+                        let ch = t / 4;
+                        let bit = t % 4;
+                        cc[ch] ^= 1u8 << bit;
+                    }
+                    cands.push(cc);
+                }
+                for &t in pos.iter().take(6) {
+                    let mut cc = codes.clone();
+                    let ch = t / 4;
+                    let bit = t % 4;
+                    cc[ch] ^= 1u8 << bit;
+                    cands.push(cc);
+                }
+                let mut ch_score = vec![0.0f64; ch_count];
+                for ch in 0..ch_count {
+                    for b in 0..4 {
+                        ch_score[ch] += score[ch * 4 + b].max(0.0);
+                    }
+                }
+                let mut best_ch = 0usize;
+                for ch in 1..ch_count {
+                    if ch_score[ch] > ch_score[best_ch] {
+                        best_ch = ch;
+                    }
+                }
+                if ch_score[best_ch] > 0.0 {
+                    let mut cc = codes.clone();
+                    for b in 0..4 {
+                        if score[best_ch * 4 + b] > 0.0 {
+                            cc[best_ch] ^= 1u8 << b;
+                        }
+                    }
+                    cands.push(cc);
+                }
+            }
+            for _ in 0..3 {
+                let mut cc = codes.clone();
+                let nmut = 1 + rng.range_usize(4);
+                for _ in 0..nmut {
+                    let i = rng.range_usize(n);
+                    let k = rng.range_usize(d);
+                    let ch = i * d + k;
+                    if rng.next_f64() < 0.5 {
+                        cc[ch] ^= 1u8 << rng.range_usize(4);
+                    } else {
+                        cc[ch] = rng.range_usize(16) as u8;
+                    }
+                }
+                cands.push(cc);
+            }
+            let flat: Vec<u8> = cands.concat();
+            let losses = self.stream_losses_batch(
+                &flat, cands.len(), vs_all, ys_all, seq_count, seq_len,
+            )?;
+            let mut j = 0usize;
+            for i in 1..losses.len() {
+                if losses[i] < losses[j] {
+                    j = i;
+                }
+            }
+            if losses[j] < base - 1e-9 {
+                codes = cands[j].clone();
+                base = losses[j];
+            } else {
+                break;
+            }
+        }
+        Ok((codes, base))
+    }
+
+    pub fn stream_ga_seed(
+        &self, vs_all: &[i8], ys_all: &[f32],
+        val_vs: &[i8], val_ys: &[f32],
+        seq_count: usize, val_seq_count: usize, seq_len: usize,
+        cfg: &StreamGaConfig,
+    ) -> Result<(f64, Vec<u8>), String> {
+        if cfg.pop < 2 {
+            return Err("нужно pop >= 2".into());
+        }
+        let n = self.n;
+        let d = self.d;
+        let ch_count = n * d;
+        let mut rng = Rng::new(cfg.seed);
+        let mut codes: Vec<Vec<u8>> = (0..cfg.pop).map(|_| {
+            (0..ch_count).map(|_| rng.range_usize(16) as u8).collect()
+        }).collect();
+        codes[0] = self.weights().to_vec();
+        codes[1] = vec![0u8; ch_count];
+        let flatten = |set: &[Vec<u8>]| -> Vec<u8> {
+            let mut flat = Vec::with_capacity(set.len() * ch_count);
+            for c in set {
+                flat.extend_from_slice(c);
+            }
+            flat
+        };
+        let mut tr_loss = {
+            let flat = flatten(&codes);
+            self.stream_losses_batch(&flat, cfg.pop, vs_all, ys_all, seq_count, seq_len)?
+        };
+        let mut va_loss = {
+            let flat = flatten(&codes);
+            self.stream_losses_batch(&flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len)?
+        };
+        let mut best_val = f64::INFINITY;
+        let mut best_codes = codes[0].clone();
+        let seq_stride_p = seq_len * self.p;
+        let seq_stride_q = seq_len * self.q;
+        for _gen in 0..cfg.generations {
+            let mut order: Vec<usize> = (0..cfg.pop).collect();
+            order.sort_unstable_by(|&a, &b| {
+                tr_loss[a].partial_cmp(&tr_loss[b]).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut vi = 0usize;
+            for i in 1..cfg.pop {
+                if va_loss[i] < va_loss[vi] {
+                    vi = i;
+                }
+            }
+            if va_loss[vi] < best_val - 1e-12 {
+                best_val = va_loss[vi];
+                best_codes = codes[vi].clone();
+            }
+            let mut refined: Vec<Vec<u8>> = Vec::new();
+            for j in 0..cfg.local_top.min(cfg.pop.saturating_sub(1)) {
+                let idx = order[j];
+                let (rc, _) = self.refine_stream(
+                    &codes[idx], vs_all, ys_all, seq_count, seq_len,
+                    cfg.local_steps, &mut rng, cfg,
+                )?;
+                let rvl = self.stream_losses_batch(
+                    &rc, 1, val_vs, val_ys, val_seq_count, seq_len,
+                )?[0];
+                if rvl < best_val - 1e-12 {
+                    best_val = rvl;
+                    best_codes = rc.clone();
+                }
+                refined.push(rc);
+            }
+            // saliency лучшей по train особи
+            let best_train = &codes[order[0]];
+            let mut grad_tot = vec![0.0f64; ch_count * 4];
+            let mut ok_grad = true;
+            for s in 0..seq_count {
+                let vs_s = &vs_all[s * seq_stride_p..(s + 1) * seq_stride_p];
+                let ys_s = &ys_all[s * seq_stride_q..(s + 1) * seq_stride_q];
+                match self.bptt_stream_batch(best_train, vs_s, ys_s, cfg.act_floor) {
+                    Ok((_, g)) => {
+                        for i in 0..grad_tot.len() {
+                            grad_tot[i] += g[i] as f64;
+                        }
+                    }
+                    Err(_) => {
+                        ok_grad = false;
+                        break;
+                    }
+                }
+            }
+            let bits = HypercubeNet::code_bits_static(best_train);
+            let mut bit_gain = vec![0.0f64; ch_count * 4];
+            if ok_grad {
+                for idx in 0..ch_count * 4 {
+                    bit_gain[idx] = grad_tot[idx]
+                        * (2.0 * bits[idx] as f64 - 1.0);
+                }
+            }
+            let mut ch_gain = vec![0.0f64; ch_count];
+            for ch in 0..ch_count {
+                for b in 0..4 {
+                    ch_gain[ch] += bit_gain[ch * 4 + b].max(0.0);
+                }
+            }
+            let mut top_ch: Vec<usize> = (0..ch_count).collect();
+            top_ch.sort_unstable_by(|&a, &b| {
+                ch_gain[b].partial_cmp(&ch_gain[a]).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let keep = ch_count.min(64usize.max(ch_count / 20)).max(1);
+            top_ch.truncate(keep);
+
+            let n_elite = cfg.elite.min(cfg.pop - 1);
+            let n_imm = cfg.immigrants.min(cfg.pop - n_elite);
+            let n_off = cfg.pop.saturating_sub(n_elite + n_imm + refined.len());
+            let mut next_codes: Vec<Vec<u8>> = Vec::with_capacity(cfg.pop);
+            for &i in &order[..n_elite] {
+                next_codes.push(codes[i].clone());
+            }
+            let pick_parent = |rng: &mut Rng, tr_loss: &[f64]| -> usize {
+                let mut best = rng.range_usize(cfg.pop);
+                for _ in 1..3 {
+                    let x = rng.range_usize(cfg.pop);
+                    if tr_loss[x] < tr_loss[best] {
+                        best = x;
+                    }
+                }
+                best
+            };
+            while next_codes.len() < n_elite + n_off {
+                let p1 = pick_parent(&mut rng, &tr_loss);
+                let p2 = pick_parent(&mut rng, &tr_loss);
+                let mut child = if rng.next_f64() < 0.7 {
+                    let mut c = vec![0u8; ch_count];
+                    for neuron in 0..n {
+                        let take1 = rng.next_f64() < 0.5;
+                        for k in 0..d {
+                            let ch = neuron * d + k;
+                            c[ch] = if take1 { codes[p1][ch] } else { codes[p2][ch] };
+                        }
+                    }
+                    c
+                } else {
+                    codes[p1].clone()
+                };
+                let nmut = if cfg.mutation_max > 0 {
+                    1 + rng.range_usize(cfg.mutation_max)
+                } else {
+                    0
+                };
+                for _ in 0..nmut {
+                    let flat = if rng.next_f64() < 0.7 {
+                        top_ch[rng.range_usize(top_ch.len())]
+                    } else {
+                        rng.range_usize(ch_count)
+                    };
+                    let i = flat / d;
+                    let k = flat % d;
+                    let ch = i * d + k;
+                    if rng.next_f64() < 0.5 {
+                        child[ch] ^= 1u8 << rng.range_usize(4);
+                    } else {
+                        child[ch] = rng.range_usize(16) as u8;
+                    }
+                }
+                next_codes.push(child);
+            }
+            for _ in 0..n_imm {
+                next_codes.push(
+                    (0..ch_count).map(|_| rng.range_usize(16) as u8).collect()
+                );
+            }
+            next_codes.extend(refined);
+            while next_codes.len() < cfg.pop {
+                next_codes.push(
+                    (0..ch_count).map(|_| rng.range_usize(16) as u8).collect()
+                );
+            }
+            next_codes.truncate(cfg.pop);
+            codes = next_codes;
+            let flat = flatten(&codes);
+            tr_loss = self.stream_losses_batch(
+                &flat, cfg.pop, vs_all, ys_all, seq_count, seq_len,
+            )?;
+            va_loss = self.stream_losses_batch(
+                &flat, cfg.pop, val_vs, val_ys, val_seq_count, seq_len,
+            )?;
+        }
+        let mut vi = 0usize;
+        for i in 1..cfg.pop {
+            if va_loss[i] < va_loss[vi] {
+                vi = i;
+            }
+        }
+        if va_loss[vi] < best_val - 1e-12 {
+            best_val = va_loss[vi];
+            best_codes = codes[vi].clone();
+        }
+        Ok((best_val, best_codes))
+    }
+
+    pub fn stream_ga_seeds(
+        &self, vs_all: &[i8], ys_all: &[f32],
+        val_vs: &[i8], val_ys: &[f32],
+        seq_count: usize, val_seq_count: usize, seq_len: usize,
+        cfg: &StreamGaConfig, seed_offset: u64, seed_count: usize,
+        threads: usize,
+    ) -> Result<Vec<StreamSeedResult>, String> {
+        if seed_count == 0 {
+            return Err("seed_count должен быть >= 1".into());
+        }
+        let n_threads = if threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        } else {
+            threads
+        }.max(1).min(seed_count);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<StreamSeedResult, String>)>();
+        std::thread::scope(|scope| {
+            for _ in 0..n_threads {
+                let tx = tx.clone();
+                let next = &next;
+                scope.spawn(move || loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= seed_count {
+                        break;
+                    }
+                    let seed = seed_offset + idx as u64;
+                    let mut c = cfg.clone();
+                    c.seed = seed;
+                    let t0 = std::time::Instant::now();
+                    let res = self.stream_ga_seed(
+                        vs_all, ys_all, val_vs, val_ys,
+                        seq_count, val_seq_count, seq_len, &c,
+                    ).map(|(score, codes)| StreamSeedResult {
+                        seed,
+                        score,
+                        codes,
+                        elapsed_s: t0.elapsed().as_secs_f64(),
+                    });
+                    let _ = tx.send((idx, res));
+                });
+            }
+            drop(tx);
+        });
+        let mut slots: Vec<Option<StreamSeedResult>> = (0..seed_count).map(|_| None).collect();
+        for (idx, res) in rx {
+            slots[idx] = Some(res?);
+        }
+        let mut out = Vec::with_capacity(seed_count);
+        for idx in 0..seed_count {
+            match slots[idx].take() {
+                Some(r) => out.push(r),
+                None => return Err(format!("не получен результат для seed-слота {idx}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub fn metric_rmse(pred: &[f64], true_y: &[f64]) -> f64 {
     let mut sum = 0.0;
     for (&p, &t) in pred.iter().zip(true_y.iter()) {

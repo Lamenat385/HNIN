@@ -4,7 +4,7 @@ use crate::ensemble::{
     available_threads, predict_ensemble_top, select_ensemble, train_ensemble, MemberResult,
 };
 use crate::net::{act8_i32, ref_tick, HypercubeNet};
-use crate::train::{metric_mae, metric_r2, metric_rmse, GaConfig};
+use crate::train::{metric_mae, metric_r2, metric_rmse, GaConfig, StreamGaConfig};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::os::raw::c_char;
@@ -730,6 +730,85 @@ pub unsafe extern "C" fn hnin_ensemble_predict_top(
 pub unsafe extern "C" fn hnin_ensemble_best_codes(h: *const EnsembleHandle, out: *mut u8) -> i32 {
     if h.is_null() || out.is_null() { set_error("null pointer"); return -1; }
     hnin_ensemble_member_codes(h, 0, out)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CStreamGaConfig {
+    pub pop: usize,
+    pub generations: usize,
+    pub elite: usize,
+    pub mutation_max: usize,
+    pub local_top: usize,
+    pub local_steps: usize,
+    pub immigrants: usize,
+    pub seed_offset: u64,
+    pub seed_count: usize,
+    pub threads: usize,
+    pub act_floor: f32,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hnin_stream_ga_seeds(
+    net: *const HypercubeNet,
+    vs: *const i8, seq_count: usize, seq_len: usize,
+    ys: *const f32,
+    val_vs: *const i8, val_seq_count: usize,
+    val_ys: *const f32,
+    cfg: *const CStreamGaConfig,
+    scores_out: *mut f64,
+    codes_out: *mut u8,
+    elapsed_out: *mut f64,
+) -> i32 {
+    if net.is_null() || cfg.is_null() || scores_out.is_null() || codes_out.is_null() {
+        set_error("null pointer");
+        return -1;
+    }
+    let net = &*net;
+    let c = &*cfg;
+    let result = (|| -> Result<(), String> {
+        let vs_s = inp(vs, seq_count * seq_len * net.p)?;
+        let ys_s = inp_f32(ys, seq_count * seq_len * net.q)?;
+        let vv_s = inp(val_vs, val_seq_count * seq_len * net.p)?;
+        let vy_s = inp_f32(val_ys, val_seq_count * seq_len * net.q)?;
+        let sc = StreamGaConfig {
+            pop: c.pop,
+            generations: c.generations,
+            elite: c.elite,
+            mutation_max: c.mutation_max,
+            local_top: c.local_top,
+            local_steps: c.local_steps,
+            immigrants: c.immigrants,
+            seed: c.seed_offset,
+            act_floor: c.act_floor,
+            budgets: vec![1, 2, 4, 8, 16, 32, 64],
+        };
+        let res = net.stream_ga_seeds(
+            vs_s, ys_s, vv_s, vy_s,
+            seq_count, val_seq_count, seq_len, &sc,
+            c.seed_offset, c.seed_count, c.threads,
+        )?;
+        let code_len = net.n * net.d;
+        let scores = out_mut(scores_out, res.len())?;
+        let codes = out_mut(codes_out, res.len() * code_len)?;
+        let mut elapsed = if elapsed_out.is_null() {
+            None
+        } else {
+            Some(out_mut(elapsed_out, res.len())?)
+        };
+        for (i, r) in res.iter().enumerate() {
+            scores[i] = r.score;
+            codes[i * code_len..(i + 1) * code_len].copy_from_slice(&r.codes);
+            if let Some(e) = elapsed.as_deref_mut() {
+                e[i] = r.elapsed_s;
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => { set_error(e); -1 }
+    }
 }
 
 #[allow(dead_code)]

@@ -31,6 +31,7 @@ __all__ = [
     "Ensemble",
     "EnsembleMember",
     "GaConfig",
+    "StreamSeedResult",
     "build_library",
     "library_path",
     "act8",
@@ -68,6 +69,22 @@ class _CGaConfig(ctypes.Structure):
         ("chunk", ctypes.c_size_t),
         ("act_floor", ctypes.c_float),
         ("verbose", ctypes.c_int32),
+    ]
+
+
+class _CStreamGaConfig(ctypes.Structure):
+    _fields_ = [
+        ("pop", ctypes.c_size_t),
+        ("generations", ctypes.c_size_t),
+        ("elite", ctypes.c_size_t),
+        ("mutation_max", ctypes.c_size_t),
+        ("local_top", ctypes.c_size_t),
+        ("local_steps", ctypes.c_size_t),
+        ("immigrants", ctypes.c_size_t),
+        ("seed_offset", ctypes.c_uint64),
+        ("seed_count", ctypes.c_size_t),
+        ("threads", ctypes.c_size_t),
+        ("act_floor", ctypes.c_float),
     ]
 
 
@@ -187,6 +204,9 @@ def _configure(lib: ctypes.CDLL) -> None:
     proto("hnin_ensemble_member_codes", c_i32, c_vp, c_size, PU8)
     proto("hnin_ensemble_predict_top", c_i32, c_vp, c_size, PI8, c_size, PI8)
     proto("hnin_ensemble_best_codes", c_i32, c_vp, PU8)
+    proto("hnin_stream_ga_seeds", c_i32, c_vp, PI8, c_size, c_size, PF32,
+          PI8, c_size, PF32, ctypes.POINTER(_CStreamGaConfig),
+          PF64, PU8, PF64)
 
 
 _LIB = _load_library()
@@ -304,6 +324,14 @@ class GaConfig:
     ):
         self.__dict__.update(locals())
         del self.__dict__["self"]
+
+
+@dataclass
+class StreamSeedResult:
+    seed: int
+    score: float
+    codes: np.ndarray
+    elapsed_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -598,6 +626,66 @@ class HypercubeNet:
             _ptr_f32(ya), float(act_floor),
             ctypes.byref(loss), grad.ctypes.data_as(PF32)))
         return float(loss.value), grad.reshape(self.n, self.d, 4)
+
+    def stream_ga_seeds(
+        self, vs, ys, val_vs, val_ys, *, pop=64, generations=400,
+        elite=4, mutation_max=4, local_top=1, local_steps=2,
+        immigrants=4, seed_offset=0, seed_count=40, threads=0,
+        act_floor=8.0,
+    ):
+        """Параллельный в Rust перебор seed'ов GA для режима 3 (stream).
+
+        vs: (S, L, p) int8, ys: (S, L, q) float; val_vs/val_ys аналогично.
+        Возвращает список StreamSeedResult(seed, score, codes, elapsed_s).
+        """
+        ptr = self._ensure()
+        va = _as_i8(vs, "vs")
+        if va.ndim == 2 and self.p == 1:
+            va = va[:, :, None]
+        if va.ndim != 3 or va.shape[2] != self.p:
+            raise ValueError(f"vs должен иметь форму (S, L, {self.p})")
+        S, L, _ = va.shape
+        if S == 0 or L == 0:
+            raise ValueError("нужны непустые vs")
+        ya = _as_f32(ys, "ys")
+        if ya.size != S * L * self.q:
+            raise ValueError(f"ys должен иметь размер S*L*{self.q}")
+        y_a = np.ascontiguousarray(np.asarray(ys, dtype=np.float32).reshape(S, L, self.q))
+        vva = _as_i8(val_vs, "val_vs")
+        if vva.ndim == 2 and self.p == 1:
+            vva = vva[:, :, None]
+        if vva.ndim != 3 or vva.shape[2] != self.p or vva.shape[1] != L:
+            raise ValueError(f"val_vs должен иметь форму (SV, {L}, {self.p})")
+        SV = vva.shape[0]
+        if SV == 0:
+            raise ValueError("нужна непустая валидация")
+        vya = _as_f32(val_ys, "val_ys")
+        if vya.size != SV * L * self.q:
+            raise ValueError(f"val_ys должен иметь размер SV*L*{self.q}")
+        vy_a = np.ascontiguousarray(np.asarray(val_ys, dtype=np.float32).reshape(SV, L, self.q))
+        cfg = _CStreamGaConfig(
+            int(pop), int(generations), int(elite), int(mutation_max),
+            int(local_top), int(local_steps), int(immigrants),
+            int(seed_offset), int(seed_count), int(threads), float(act_floor),
+        )
+        scores = np.empty(int(seed_count), dtype=np.float64)
+        codes = np.empty(int(seed_count) * self.n * self.d, dtype=np.uint8)
+        elapsed = np.empty(int(seed_count), dtype=np.float64)
+        _check(_LIB.hnin_stream_ga_seeds(
+            ptr,
+            _ptr_i8(np.ascontiguousarray(va.reshape(-1), dtype=np.int8)), S, L,
+            _ptr_f32(np.ascontiguousarray(y_a.reshape(-1), dtype=np.float32)),
+            _ptr_i8(np.ascontiguousarray(vva.reshape(-1), dtype=np.int8)), SV,
+            _ptr_f32(np.ascontiguousarray(vy_a.reshape(-1), dtype=np.float32)),
+            ctypes.byref(cfg),
+            scores.ctypes.data_as(PF64), _ptr_u8(codes), elapsed.ctypes.data_as(PF64),
+        ))
+        codes = codes.reshape(int(seed_count), self.n, self.d).astype(np.int8)
+        return [
+            StreamSeedResult(int(seed_offset + i), float(scores[i]),
+                             codes[i].copy(), float(elapsed[i]))
+            for i in range(int(seed_count))
+        ]
 
     def rmse_code(self, codes, vs, ys) -> float:
         ptr = self._ensure()

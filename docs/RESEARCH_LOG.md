@@ -25,7 +25,7 @@
 | [`task_mode2_order_d.ipynb`](../notebooks/task_mode2_order_d.ipynb) | E13, E14 | режим 2 с `N`/`M` порядка `d` и положительным сдвигом |
 | [`task_mode3_denoise.ipynb`](../notebooks/task_mode3_denoise.ipynb) | E15 | режим 3: очистка зашумлённой синусоиды |
 | [`task_mode3_iterate.ipynb`](../notebooks/task_mode3_iterate.ipynb) | E16 | повторное применение модели E15 к её же выходу |
-| [`task_mode3_markov.ipynb`](../notebooks/task_mode3_markov.ipynb) | E17 | режим 3: марковская цепь порядка 5 с авторегрессией |
+| [`task_mode3_markov.ipynb`](../notebooks/task_mode3_markov.ipynb) | E17, E18 | режим 3: марковская цепь порядка 5, авторегрессия, перебор 40 seed'ов |
 
 ## 2. Сводка ключевых результатов
 
@@ -48,7 +48,8 @@
 | E14 | Режим 2, положительный сдвиг, `N,M` порядка `d` | `N,M` порядка `d`; задача 2 (сумма 4 синусоид) | 13.79–15.77 | 40.68/40.90/43.98 | 18.69–23.97 | ≈-3 | [task_mode2_order_d.ipynb](../notebooks/task_mode2_order_d.ipynb) |
 | E15 | Режим 3: очистка шумной синусоиды | `d=4`, `N=M=4`, `σ=30`, GA+STE; шумовой baseline test RMSE 28.88 | 22.23 | 21.80 | 17.05 | 0.8518 | [task_mode3_denoise.ipynb](../notebooks/task_mode3_denoise.ipynb) |
 | E16 | Режим 3: применение модели E15 к своему выходу | 1 проход лучший; 2-й: reset RMSE 46.02 / continuous 25.22 | — | 21.80 (1-й) | 17.05 | 0.8518 | [task_mode3_iterate.ipynb](../notebooks/task_mode3_iterate.ipynb) |
-| E17 | Режим 3: 3-символьная цепь порядка 5, авторегрессия на точных символах | `d=5`, `p=q=3`, `N=M=4`, one-hot×32; one-step acc test 0.469, rollout 0.547 | — | RMSE 16.39 (one-step) | — | — | [task_mode3_markov.ipynb](../notebooks/task_mode3_markov.ipynb) |
+| E17 | Режим 3: 3-символьная цепь порядка 5, одиночный seed (история) | `d=5`, `p=q=3`, `N=M=4`, one-hot×32, `seed=0`; test acc 0.469, rollout 0.547 | — | RMSE 16.39 (one-step) | — | — | история репозитория (до 40-seed sweep) |
+| E18 | Режим 3: цепь порядка 5, перебор 40 seed'ов в Rust | `stream_ga_seeds`, 22 потока; test acc 0.383±0.041, rollout 0.371±0.070; лучший по val seed 8: test acc 0.385, rollout 0.391 | — | RMSE 17.04 (best val) | — | — | [task_mode3_markov.ipynb](../notebooks/task_mode3_markov.ipynb) |
 
 ## 3. E1: задача 1 — полином седьмой степени без сдвига
 
@@ -280,14 +281,36 @@ x=v/20,\qquad y=60\bigl(\sin x+0.5\sin 2x+0.25\sin 3x\bigr).
 
 **Вывод.** HNIN в режиме 3 с авторегрессией частично улавливает зависимость порядка 5 (точность выше случайной), но не реализует цепь точно; обратная связь по приведённым к символам выходам всё равно накапливает ошибку. Ограничения: один seed, детерминированная цепь периода 5, малые выборки; стохастическая цепь порядка 5 не проверялась.
 
-## 14. Инфраструктурные проверки и ограничения сессии
+## 14. E18: перебор 40 seed'ов для режима 3 в параллельном Rust
+
+**Мотивация.** Одиночный запуск E17 (`seed=0`, test accuracy `0.469`, rollout `0.547`) оказался нестабильным: потребовался честный перебор seed'ов.
+
+**Реализация.** В Rust-ядро (`hnin-rs/src/train.rs`, C ABI `hnin_stream_ga_seeds`) добавлен нативный меметический GA для режима 3 (`StreamGaConfig`, `stream_ga_seeds`), который запускает `seed_count` независимых обучений через `std::thread::scope` по всем доступным CPU и возвращает `StreamSeedResult`. В Python-обёртку добавлен `HypercubeNet.stream_ga_seeds(vs, ys, val_vs, val_ys, ..., seed_count=40, threads=0)`. Ноутбук `task_mode3_markov.ipynb` переведён на этот перебор: 40 seed'ов (`seed=0..39`), те же данные/гиперпараметры (`d=5`, `p=q=3`, `N=M=4`, `pop=64`, `generations=400`), выбор лучшего seed'а только по validation MSE.
+
+**Время:** wall `66.8 с`, суммарное время по seed'ам `1249.7 с`, ускорение `18.7x` на 22 логических CPU.
+
+**Распределение по 40 seed'ам (mean ± std, min..max):**
+
+| Метрика | Значение |
+| --- | --- |
+| Val RMSE | `16.94 ± 0.31`, `16.51..17.91` |
+| Val accuracy | `0.366 ± 0.044`, `0.281..0.438` |
+| Test accuracy | `0.383 ± 0.041`, `0.271..0.479` |
+| Test RMSE | `18.65 ± 3.70`, `16.06..33.95` |
+| Авторегрессия (8 шагов, test) | `0.371 ± 0.070`, `0.219..0.531` |
+
+**Лучший по validation seed `8`:** val RMSE `16.51`, val accuracy `0.417`, test accuracy `0.385`, test RMSE `17.04`, rollout accuracy `0.391`; по шагам `[0.375, 0.125, 0.5, 0.5, 0.125, 0.5, 0.375, 0.625]`. Примеры вырождения: контекст `[0,2,2,1,2]` → истинное продолжение `[0,2,2,1,2,0,2,2]`, предсказание `[2,2,2,2,2,2,2,2]`; контекст `[0,1,0,0,1]` → `[2,2,2,2,2,2,2,2]`.
+
+**Вывод.** На 40 seed'ах средние test accuracy `0.383` и rollout accuracy `0.371` лишь немного выше случайного уровня `0.333`; разброс большой. Одиночный `seed=0` E17 был удачным выбросом в верхней части распределения. Лучший по validation seed не гарантирует лучший тест. Параллельный Rust-перебор ускорил sweep примерно в 19 раз.
+
+## 15. Инфраструктурные проверки и ограничения сессии
 
 - Встроенная самопроверка Python (`python hnin.py selftest`) и Rust (`hnin-rs selftest`) проходят; проверены точная арифметика, совпадение такта с эталоном, режимы, BPTT, градиент, `place`, `memetic_ga`.
-- Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
+- Python-обёртка `hnin_rs` проверена на инференсе, `eval_codes`, `eval_periodic_codes`, `bptt_periodic`, `eval_stream_codes`, `bptt_stream`, `stream_ga_seeds` (40 seed'ов в параллельном Rust), `ref_tick`/`act8`, `memetic_ga`, `ste_descent`, `refine_pairs`, `fit*` и `train_ensemble`.
 - Удалены устаревшие методы Python-ядра `refine_channels`, `polish`, `basin_hop`, `qround`, `_loss_mode1`; документация консолидирована в `README.md` и `TRAINING.md`.
 - Ограничения результатов: малые выборки (51 val / 51 test в задачах синусоиды), высокая дисперсия GA по seed, отсутствие полноценного обучения на `d=10`, HNIN уступает классическому MLP на гладкой одномерной регрессии; результаты не следует обобщать за пределы указанных конфигураций.
 
-## 15. Воспроизведение
+## 16. Воспроизведение
 
 ```bash
 # Python-ядро и самопроверка
